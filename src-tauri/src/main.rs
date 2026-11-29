@@ -1,6 +1,8 @@
 // Sem console extra no Windows em builds de release.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod voices;
+
 use aura_core::srt::{self, LoadedSubtitles};
 use media_server::MediaServer;
 use tauri::Manager;
@@ -26,7 +28,11 @@ fn main() {
             app.manage(server);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![media_url, load_subtitles])
+        .invoke_handler(tauri::generate_handler![
+            media_url,
+            load_subtitles,
+            voices::analyze_voices
+        ])
         .run(tauri::generate_context!())
         .expect("erro ao iniciar o Slash Aura");
 }

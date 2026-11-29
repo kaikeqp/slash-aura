@@ -1,8 +1,10 @@
 //! Relatório de segmentação para revisão humana:
-//! `cargo run -p aura-core --example eval_pauses -- legenda_en.srt <duração_em_s> [--freq menos|normal|mais] [--csv saida.csv]`
+//! `cargo run -p aura-core --example eval_pauses -- legenda_en.srt <duração_em_s> [--freq menos|normal|mais] [--voices vozes.json] [--csv saida.csv]`
 
 use aura_core::{
-    segmentation::{Candidate, PauseFrequency, Reason, SegmentationParams, Strategy, plan},
+    segmentation::{
+        Candidate, PauseFrequency, Reason, SegmentationParams, Strategy, VoiceSimilarity, plan_with_voices,
+    },
     srt,
     types::Cue,
 };
@@ -11,7 +13,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [path, duration_s, rest @ ..] = args.as_slice() else {
         panic!(
-            "uso: eval_pauses <legenda_en.srt> <duração_em_s> [--freq menos|normal|mais] [--csv saida.csv]"
+            "uso: eval_pauses <legenda_en.srt> <duração_em_s> [--freq menos|normal|mais] [--voices vozes.json] [--csv saida.csv]"
         );
     };
     let duration_ms = (duration_s.parse::<f64>().expect("duração inválida") * 1000.0) as u64;
@@ -22,14 +24,23 @@ fn main() {
         Some("mais") => PauseFrequency::More,
         _ => PauseFrequency::Normal,
     };
-    println!("frequência: {frequency:?}");
+    // JSON de VoiceSimilarity, gerado pelo exemplo `voice_report` da crate analysis.
+    let voices: VoiceSimilarity = option("--voices")
+        .map(|file| {
+            serde_json::from_slice(&std::fs::read(file).expect("arquivo de vozes")).expect("JSON de vozes")
+        })
+        .unwrap_or_default();
+    println!(
+        "frequência: {frequency:?} · vozes: {} falas analisadas",
+        voices.0.len()
+    );
     let loaded = srt::load(&std::fs::read(path).expect("não consegui ler a legenda")).expect("SRT inválido");
     let cues = loaded.cues;
     let params = SegmentationParams::for_frequency(frequency);
     let mut csv = String::from("estrategia,pausa_ms,pausa,trecho_s,score,motivos,fala_antes,fala_depois\n");
 
     for strategy in [Strategy::GapOnly, Strategy::Scored] {
-        let chosen = plan(&cues, 0, duration_ms, strategy, &params);
+        let chosen = plan_with_voices(&cues, 0, duration_ms, strategy, &params, &voices);
         let mut lengths: Vec<f64> = Vec::new();
         let mut last = 0;
         for c in &chosen {
@@ -91,6 +102,8 @@ fn reasons(c: &Candidate) -> String {
             Reason::ContinuationNext => "continua na próxima".into(),
             Reason::NonSpeechBreak => "pausa sonora".into(),
             Reason::EndOfDialogue => "fim do diálogo".into(),
+            Reason::VoiceChange { similarity } => format!("troca de voz ({similarity:.2})"),
+            Reason::SameVoice { similarity } => format!("mesma voz ({similarity:.2})"),
         })
         .collect::<Vec<_>>()
         .join(", ")

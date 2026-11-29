@@ -6,7 +6,7 @@ use std::{sync::Arc, time::Duration};
 use aura_core::{
     cue_lookup::{CueIndex, replay_range},
     player::{self, Attempt, Effect as Fx, Event, HelpLevel, State},
-    segmentation::{self, PauseFrequency, SegmentationParams, Strategy},
+    segmentation::{self, PauseFrequency, SegmentationParams, Strategy, VoiceSimilarity},
     segments::Segments,
     types::Lang,
 };
@@ -68,6 +68,11 @@ pub fn StudyPlayer() -> impl IntoView {
     let frequency = RwSignal::new(PauseFrequency::Normal);
     let state = RwSignal::new(State::start());
     let attempts = RwSignal::new(Vec::<Attempt>::new());
+    let video_path = RwSignal::new(None::<String>);
+    // Troca de voz entre falas (análise nativa em segundo plano); vazia até a análise terminar.
+    let voices = RwSignal::new(VoiceSimilarity::default());
+    let use_voices = RwSignal::new(true);
+    let voice_status = RwSignal::new(String::from("carregue vídeo e legenda EN"));
 
     let push = move |msg: String| log.update(|l| l.push(msg));
 
@@ -77,16 +82,16 @@ pub fn StudyPlayer() -> impl IntoView {
         let offset = en.offset_ms.get();
         let pauses: Vec<u64> = en.index.with(|index| {
             index.as_ref().map_or_else(Vec::new, |index| {
-                segmentation::plan(
-                    index.cues(),
-                    offset,
-                    duration,
-                    strategy.get(),
-                    &SegmentationParams::for_frequency(frequency.get()),
-                )
-                .into_iter()
-                .map(|c| c.at_ms)
-                .collect()
+                let params = SegmentationParams::for_frequency(frequency.get());
+                let plan = |v: &VoiceSimilarity| {
+                    segmentation::plan_with_voices(index.cues(), offset, duration, strategy.get(), &params, v)
+                };
+                let chosen = if use_voices.get() {
+                    voices.with(plan)
+                } else {
+                    plan(&VoiceSimilarity::default())
+                };
+                chosen.into_iter().map(|c| c.at_ms).collect()
             })
         });
         let speech_starts: Vec<u64> = en.index.with(|index| {
@@ -230,6 +235,36 @@ pub fn StudyPlayer() -> impl IntoView {
         })
     });
 
+    // Analisa as vozes sempre que vídeo e legenda EN mudam. Uma geração descarta resultados
+    // atrasados de uma análise anterior.
+    let generation = StoredValue::new(0u32);
+    Effect::new(move |_| {
+        let (Some(path), Some(index)) = (video_path.get(), en.index.get()) else {
+            return;
+        };
+        let current = generation.get_value() + 1;
+        generation.set_value(current);
+        voices.set(VoiceSimilarity::default());
+        voice_status.set("analisando vozes… (na primeira vez leva ~20 s por 10 min de vídeo)".into());
+        let offset = en.offset_ms.get_untracked();
+        spawn_local(async move {
+            let result = api::analyze_voices(&path, index.cues(), offset).await;
+            if generation.get_value() != current {
+                return;
+            }
+            match result {
+                Ok(found) => {
+                    voice_status.set(format!("vozes: {} falas comparadas", found.0.len()));
+                    voices.set(found);
+                }
+                Err(e) => {
+                    voice_status.set("vozes: indisponível (pausas só pela legenda)".into());
+                    push(format!("análise de vozes falhou: {e}"));
+                }
+            }
+        });
+    });
+
     let pick_video = move |_| {
         spawn_local(async move {
             let path = match api::pick_file("Vídeos", &["mp4", "m4v", "mkv", "webm"]).await {
@@ -244,6 +279,7 @@ pub fn StudyPlayer() -> impl IntoView {
                     mode.set(None);
                     attempts.set(Vec::new());
                     duration_ms.set(None);
+                    video_path.set(Some(path));
                     src.set(Some(url));
                 }
                 Err(e) => push(format!("erro em media_url: {e}")),
@@ -404,7 +440,12 @@ pub fn StudyPlayer() -> impl IntoView {
                     }
                 })
                 .collect_view()}
+            <span class="spacer-small"></span>
+            <button class:active=move || use_voices.get() on:click=move |_| use_voices.update(|v| *v = !*v)>
+                "Usar vozes"
+            </button>
         </div>
+        <div class="status">{move || voice_status.get()}</div>
         <div class="stage">
             <video
                 node_ref=video_ref

@@ -1,0 +1,13 @@
+[package]
+name = "analysis"
+edition.workspace = true
+version.workspace = true
+
+# Análise de áudio nativa (só desktop): troca de voz entre falas via sherpa-onnx (Apache-2.0).
+# O build baixa a biblioteca nativa pré-compilada do sherpa-onnx na primeira compilação.
+[dependencies]
+aura-core = { path = "../core" }
+sherpa-onnx = "=2.0.3"
+
+[dev-dependencies]
+serde_json.workspace = true

@@ -13,3 +13,4 @@ serde.workspace = true
 serde_json.workspace = true
 aura-core = { path = "../crates/core" }
 media-server = { path = "../crates/media-server" }
+analysis = { path = "../crates/analysis" }

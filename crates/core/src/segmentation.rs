@@ -2,12 +2,15 @@
 //!
 //! 1. Candidatos: fronteiras entre falas consecutivas (nunca dentro de uma fala, nem quando
 //!    cues se sobrepõem). O corte fica dentro da lacuna, um pouco depois do fim da fala.
-//! 2. Pontuação por candidato: lacuna e, na estratégia `Scored`, sinais do texto.
+//! 2. Pontuação por candidato: lacuna e, na estratégia `Scored`, sinais do texto e, quando a
+//!    análise de áudio existe, troca de voz entre as falas (o sinal que separa diálogos densos).
 //! 3. Seleção global por programação dinâmica: maximiza `Σ (pontuação − custo da pausa)` menos
 //!    penalidades de duração dos trechos. Assim uma pausa só entra se valer a interrupção, e um
 //!    trecho longo demais força o "menor prejuízo" sem nunca cortar no meio de uma fala.
 //!
 //! Todos os números estão em `SegmentationParams` e são hipóteses a calibrar (PRD §5.2).
+
+use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -47,6 +50,18 @@ pub struct SegmentationParams {
     pub open_ending: f64,
     pub continuation_next: f64,
     pub non_speech_break: f64,
+    /// Bônus máximo quando a próxima fala tem outra voz.
+    pub voice_change: f64,
+    /// Penalidade quando a mesma voz continua.
+    pub same_voice: f64,
+    // A semelhança absoluta varia com o modelo e com a trilha sonora de cada vídeo; o que separa
+    // bem as trocas de voz é a *ordem* dos valores. Por isso os limites são percentis do vídeo.
+    /// Falas entre as menos parecidas do vídeo (percentil ≤ isto) ganham o bônus cheio.
+    pub voice_change_percentile: f32,
+    /// Falas entre as mais parecidas (percentil ≥ isto) recebem a penalidade cheia.
+    pub same_voice_percentile: f32,
+    /// Acima disso é sempre a mesma voz, qualquer que seja o percentil.
+    pub same_voice_absolute: f32,
 }
 
 impl Default for SegmentationParams {
@@ -66,6 +81,11 @@ impl Default for SegmentationParams {
             open_ending: -20.0,
             continuation_next: -25.0,
             non_speech_break: 10.0,
+            voice_change: 25.0,
+            same_voice: -10.0,
+            voice_change_percentile: 0.25,
+            same_voice_percentile: 0.60,
+            same_voice_absolute: 0.85,
         }
     }
 }
@@ -116,9 +136,18 @@ pub enum Reason {
     ContinuationNext,
     /// Há efeito sonoro/música preenchendo a lacuna.
     NonSpeechBreak,
+    /// A próxima fala tem outra voz (semelhança de voz entre as duas falas).
+    VoiceChange { similarity: f32 },
+    /// A mesma voz continua na próxima fala.
+    SameVoice { similarity: f32 },
     /// Última fala do vídeo.
     EndOfDialogue,
 }
+
+/// Semelhança (cosseno) entre a voz de cada fala e a da fala anterior, indexada pelo `seq` da fala.
+/// Vem da análise de áudio (crate `analysis`); vazia quando não há análise.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct VoiceSimilarity(pub HashMap<u32, f32>);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -139,7 +168,28 @@ pub fn candidates(
     strategy: Strategy,
     params: &SegmentationParams,
 ) -> Vec<Candidate> {
+    candidates_with_voices(
+        cues,
+        offset_ms,
+        duration_ms,
+        strategy,
+        params,
+        &VoiceSimilarity::default(),
+    )
+}
+
+/// Como `candidates`, usando também a troca de voz entre falas (só na estratégia `Scored`).
+pub fn candidates_with_voices(
+    cues: &[Cue],
+    offset_ms: i64,
+    duration_ms: u64,
+    strategy: Strategy,
+    params: &SegmentationParams,
+    voices: &VoiceSimilarity,
+) -> Vec<Candidate> {
     let speech: Vec<&Cue> = cues.iter().filter(|c| !c.non_speech).collect();
+    let mut sorted_voices: Vec<f32> = voices.0.values().copied().collect();
+    sorted_voices.sort_by(f32::total_cmp);
     let mut out = Vec::new();
     // Fim mais tardio entre as falas até aqui: um cue longo sobreposto mantém a fala "aberta".
     let mut speech_end = 0u64;
@@ -184,6 +234,14 @@ pub fn candidates(
             if fills_gap {
                 add(Reason::NonSpeechBreak, params.non_speech_break);
             }
+            if let Some(&similarity) = next.and_then(|n| voices.0.get(&n.seq)) {
+                let weight = voice_weight(similarity, percentile(&sorted_voices, similarity), params);
+                if weight > 0.0 {
+                    add(Reason::VoiceChange { similarity }, weight);
+                } else if weight < 0.0 {
+                    add(Reason::SameVoice { similarity }, weight);
+                }
+            }
         }
         out.push(Candidate {
             at_ms,
@@ -203,7 +261,26 @@ pub fn plan(
     strategy: Strategy,
     params: &SegmentationParams,
 ) -> Vec<Candidate> {
-    let candidates = candidates(cues, offset_ms, duration_ms, strategy, params);
+    plan_with_voices(
+        cues,
+        offset_ms,
+        duration_ms,
+        strategy,
+        params,
+        &VoiceSimilarity::default(),
+    )
+}
+
+/// Como `plan`, usando também a troca de voz entre falas.
+pub fn plan_with_voices(
+    cues: &[Cue],
+    offset_ms: i64,
+    duration_ms: u64,
+    strategy: Strategy,
+    params: &SegmentationParams,
+    voices: &VoiceSimilarity,
+) -> Vec<Candidate> {
+    let candidates = candidates_with_voices(cues, offset_ms, duration_ms, strategy, params, voices);
     // Nós: 0 = início do vídeo, 1..=n = candidatos, n+1 = fim do vídeo.
     let n = candidates.len();
     let at = |k: usize| match k {
@@ -288,6 +365,22 @@ fn length_penalty(len: u64, speech_ms: u64, is_final: bool, p: &SegmentationPara
         // Inclinação forte: mais barato pagar uma pausa ruim do que um trecho gigante.
         40.0 + 6.0 * secs(speech_ms - p.soft_max_speech_ms)
     })
+}
+
+/// Fração dos valores do vídeo estritamente menores que `value` (0 = o menos parecido).
+fn percentile(sorted: &[f32], value: f32) -> f32 {
+    sorted.partition_point(|&v| v < value) as f32 / sorted.len().max(1) as f32
+}
+
+/// Bônus cheio nas falas menos parecidas do vídeo, penalidade cheia nas mais parecidas,
+/// interpolação linear entre os dois percentis.
+fn voice_weight(similarity: f32, percentile: f32, p: &SegmentationParams) -> f64 {
+    if similarity >= p.same_voice_absolute {
+        return p.same_voice;
+    }
+    let (low, high) = (p.voice_change_percentile as f64, p.same_voice_percentile as f64);
+    let t = ((percentile as f64 - low) / (high - low)).clamp(0.0, 1.0);
+    p.voice_change + t * (p.same_voice - p.voice_change)
 }
 
 enum Ending {
@@ -515,6 +608,67 @@ mod tests {
             fewer < normal && normal < more,
             "menos {fewer}, normal {normal}, mais {more}"
         );
+    }
+
+    #[test]
+    fn peso_da_voz_usa_o_percentil_do_video_e_a_trava_absoluta() {
+        let p = params();
+        assert_eq!(voice_weight(0.50, 0.10, &p), p.voice_change);
+        assert_eq!(voice_weight(0.70, 0.90, &p), p.same_voice);
+        let mid = voice_weight(0.60, 0.425, &p);
+        assert!(mid > p.same_voice && mid < p.voice_change);
+        // Mesmo entre as menos parecidas do vídeo, 0,9 é a mesma voz.
+        assert_eq!(voice_weight(0.90, 0.0, &p), p.same_voice);
+    }
+
+    #[test]
+    fn percentil_dentro_do_video() {
+        let sorted = [0.3, 0.5, 0.6, 0.9];
+        assert_eq!(percentile(&sorted, 0.3), 0.0);
+        assert_eq!(percentile(&sorted, 0.6), 0.5);
+        assert_eq!(percentile(&sorted, 0.95), 1.0);
+        assert_eq!(percentile(&[], 0.5), 0.0);
+    }
+
+    /// ~40 s de falas encostadas com ponto final: todas as fronteiras empatam pelo texto.
+    fn dense_scene() -> Vec<Cue> {
+        (0..10)
+            .map(|i| speech(i + 1, 25.0 + i as f64 * 4.0, 29.0 + i as f64 * 4.0, "Sentence."))
+            .collect()
+    }
+
+    #[test]
+    fn troca_de_voz_decide_onde_cortar_a_cena_densa() {
+        let cues = dense_scene();
+        // Mesma voz em todas as fronteiras, exceto na fala 6 (começa em 45 s), que é outra pessoa.
+        let mut voices = VoiceSimilarity::default();
+        for seq in 2..=10 {
+            voices.0.insert(seq, if seq == 6 { 0.55 } else { 0.92 });
+        }
+        let chosen = plan_with_voices(&cues, 0, 120_000, Strategy::Scored, &params(), &voices);
+        let inside: Vec<u32> = chosen
+            .iter()
+            .filter(|c| c.at_ms > 26_000 && c.at_ms < 64_000)
+            .map(|c| c.after_cue_seq)
+            .collect();
+        assert_eq!(
+            inside,
+            [5],
+            "o corte deve cair antes da fala 6, na troca de voz: {chosen:?}"
+        );
+        assert!(
+            chosen
+                .iter()
+                .any(|c| c.reasons.contains(&Reason::VoiceChange { similarity: 0.55 }))
+        );
+    }
+
+    #[test]
+    fn so_lacuna_ignora_a_voz() {
+        let cues = dense_scene();
+        let voices = VoiceSimilarity((2..=10).map(|seq| (seq, 0.3)).collect());
+        let with = candidates_with_voices(&cues, 0, 120_000, Strategy::GapOnly, &params(), &voices);
+        assert_eq!(with, candidates(&cues, 0, 120_000, Strategy::GapOnly, &params()));
     }
 
     #[test]
