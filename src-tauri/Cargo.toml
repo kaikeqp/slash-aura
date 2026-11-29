@@ -1,0 +1,15 @@
+[package]
+name = "slash-aura"
+edition.workspace = true
+version.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde.workspace = true
+serde_json.workspace = true
+aura-core = { path = "../crates/core" }
+media-server = { path = "../crates/media-server" }

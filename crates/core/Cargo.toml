@@ -1,0 +1,12 @@
+[package]
+name = "aura-core"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+serde.workspace = true
+encoding_rs = "0.8"
+chardetng = "1"
+
+[dev-dependencies]
+serde_json.workspace = true
