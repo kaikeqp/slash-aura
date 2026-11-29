@@ -4,6 +4,9 @@
 
 use aura_core::{encoding, srt};
 
+/// Rótulo e teste de uma faixa de lacuna.
+type Bucket = (&'static str, fn(i64) -> bool);
+
 fn main() {
     let path = std::env::args().nth(1).expect("uso: inspect_srt <arquivo.srt>");
     let decoded = encoding::decode(&std::fs::read(&path).expect("não consegui ler o arquivo"));
@@ -36,7 +39,7 @@ fn main() {
         .windows(2)
         .map(|w| w[1].start_ms as i64 - w[0].end_ms as i64)
         .collect();
-    let buckets: [(&str, fn(i64) -> bool); 6] = [
+    let buckets: [Bucket; 6] = [
         ("sobreposição (<0)", |g| g < 0),
         ("encostados (0)", |g| g == 0),
         ("1–299 ms", |g| (1..300).contains(&g)),

@@ -10,3 +10,4 @@ chardetng = "1"
 
 [dev-dependencies]
 serde_json.workspace = true
+proptest = "1"
