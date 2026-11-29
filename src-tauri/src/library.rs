@@ -7,7 +7,7 @@ use std::{
 };
 
 use aura_core::{
-    library::{AttemptRecord, OpenedVideo, StudySettings, VideoSummary},
+    library::{AttemptRecord, ImportKind, OpenedVideo, StudySettings, VideoSummary},
     srt::{self, LoadedSubtitles},
 };
 use media_server::MediaServer;
@@ -65,19 +65,32 @@ pub fn import_video(
     en_path: String,
     pt_path: Option<String>,
     title: Option<String>,
+    kind: ImportKind,
 ) -> Result<String, String> {
     let fingerprint =
         fingerprint(Path::new(&video_path)).map_err(|e| format!("não consegui ler o vídeo: {e}"))?;
     let (en_name, en_bytes) = read_subtitles(&en_path, "EN")?;
     let pt = pt_path.as_deref().map(|p| read_subtitles(p, "PT")).transpose()?;
-    let title = title.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| {
-        Path::new(&video_path)
-            .file_stem()
-            .map_or_else(|| video_path.clone(), |s| s.to_string_lossy().into_owned())
-    });
+    let title = title
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| match &kind {
+            ImportKind::Episode { episode, .. } => format!("Episódio {episode}"),
+            _ => Path::new(&video_path)
+                .file_stem()
+                .map_or_else(|| video_path.clone(), |s| s.to_string_lossy().into_owned()),
+        });
+    if let ImportKind::Episode {
+        series: aura_core::library::SeriesChoice::New(name),
+        ..
+    } = &kind
+        && name.trim().is_empty()
+    {
+        return Err("informe o nome da série".into());
+    }
     let id = lock(&library)?
         .insert_video(&NewVideo {
             title: title.trim(),
+            kind: &kind,
             path: &video_path,
             fingerprint: &fingerprint,
             en: TrackInput {

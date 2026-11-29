@@ -6,9 +6,9 @@
   --border: #30303d;
   --text: #ececf1;
   --muted: #9b9bad;
-  --accent: #7c5cff;
-  --accent-hover: #9478ff;
-  --accent-soft: rgba(124, 92, 255, 0.18);
+  --accent: #ff7a1a;
+  --accent-hover: #ff9545;
+  --accent-soft: rgba(255, 122, 26, 0.18);
   --danger: #d9534f;
   --warn-bg: #3a2f12;
   --warn-border: #c9a227;
@@ -65,7 +65,7 @@ button.suggested { border: 2px solid var(--accent); background: var(--accent-sof
 .brand { display: flex; align-items: baseline; gap: 10px; }
 .brand .logo {
   width: 28px; height: 28px; border-radius: 50%; align-self: center;
-  background: radial-gradient(circle at 35% 35%, #a58cff, var(--accent) 60%, #4b33b8);
+  background: radial-gradient(circle at 35% 35%, #ffc08f, var(--accent) 60%, #b14a05);
 }
 
 /* Biblioteca */
@@ -106,7 +106,7 @@ button.suggested { border: 2px solid var(--accent); background: var(--accent-sof
   display: flex; align-items: center; gap: 12px; padding: 14px 16px;
   background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
 }
-.file-row.done { border-color: rgba(124, 92, 255, 0.6); }
+.file-row.done { border-color: rgba(255, 122, 26, 0.6); }
 .file-row .icon { font-size: 22px; width: 28px; text-align: center; }
 .file-row .info { flex: 1; min-width: 0; }
 .file-row .name { color: var(--muted); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -144,7 +144,8 @@ button.suggested { border: 2px solid var(--accent); background: var(--accent-sof
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
 }
 .icon-btn:hover { background: rgba(255, 255, 255, 0.2); border-color: transparent; }
-.icon-btn.play { width: 50px; height: 50px; font-size: 20px; background: var(--accent); }
+.icon-btn.play { width: 50px; height: 50px; padding: 0; background: var(--accent); }
+.icon-btn svg { display: block; }
 .icon-btn.play:hover { background: var(--accent-hover); }
 .icon-btn.on { background: var(--accent-soft); border-color: var(--accent); }
 
@@ -154,9 +155,12 @@ button.suggested { border: 2px solid var(--accent); background: var(--accent-sof
   background: rgba(255, 255, 255, 0.22); transition: top 0.1s, height 0.1s;
 }
 .timeline:hover .track { top: 5px; height: 8px; }
-.timeline .current { position: absolute; top: 0; bottom: 0; background: rgba(124, 92, 255, 0.35); }
+.timeline .current {
+  position: absolute; top: -3px; bottom: -3px; border-radius: 3px;
+  background: rgba(255, 220, 190, 0.35); box-shadow: inset 0 0 0 1px rgba(255, 220, 190, 0.6);
+}
 .timeline .played { position: absolute; left: 0; top: 0; bottom: 0; background: var(--accent); border-radius: 2px; }
-.timeline .marker { position: absolute; top: -3px; bottom: -3px; width: 2px; margin-left: -1px; background: #ffd34d; }
+.timeline .marker { position: absolute; top: -3px; bottom: -3px; width: 2px; margin-left: -1px; background: rgba(255, 255, 255, 0.85); }
 
 .subtitle {
   position: absolute; left: 0; right: 0; bottom: 7%; z-index: 1;
@@ -198,4 +202,38 @@ button.suggested { border: 2px solid var(--accent); background: var(--accent-sof
   position: absolute; left: 50%; bottom: 140px; transform: translateX(-50%); z-index: 5;
   max-width: 80%; padding: 10px 16px; border-radius: 10px;
   background: rgba(58, 47, 18, 0.95); border: 1px solid var(--warn-border);
+}
+
+.subtitle p.secondary {
+  font-size: clamp(14px, 1.9vw, 24px); font-weight: 500; color: #ffd34d; margin-top: 2px;
+}
+
+/* Biblioteca: abas e séries */
+.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); margin-bottom: 20px; }
+.tabs button {
+  background: none; border: none; border-bottom: 2px solid transparent; border-radius: 0;
+  padding: 10px 14px; color: var(--muted); font-weight: 600;
+}
+.tabs button:hover { color: var(--text); background: none; }
+.tabs button.active { color: var(--text); border-bottom-color: var(--accent); }
+.tabs .count {
+  margin-left: 6px; font-size: 12px; font-weight: 500; padding: 1px 7px; border-radius: 99px;
+  background: var(--surface-2); color: var(--muted);
+}
+.series-header { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }
+.series-title { font-size: 20px; }
+.season { margin-top: 18px; }
+.season h3 { font-size: 15px; margin: 0 0 10px; color: var(--muted); font-weight: 600; }
+
+/* Importação: tipo e dados da série */
+.segmented.kinds button { padding: 10px 8px; }
+.series-fields {
+  display: flex; flex-direction: column; gap: 12px; padding: 14px 16px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+}
+.numbers { display: flex; gap: 12px; }
+.numbers .field-title { flex: 1; }
+.field-title select {
+  font: inherit; color: var(--text); padding: 10px 12px; border-radius: 8px;
+  background: var(--surface-2); border: 1px solid var(--border);
 }

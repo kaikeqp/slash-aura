@@ -6,7 +6,10 @@ mod fingerprint;
 use std::{fmt, path::Path, time::SystemTime};
 
 use aura_core::{
-    library::{AttemptRecord, Progress, StudySettings, VideoSummary},
+    library::{
+        AttemptRecord, EpisodeInfo, ImportKind, MediaKind, Progress, SeriesChoice, StudySettings,
+        VideoSummary,
+    },
     player::HelpLevel,
     types::Lang,
 };
@@ -15,7 +18,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 pub use fingerprint::{Fingerprint, fingerprint};
 
 /// Cada item é aplicado uma vez, em ordem; a versão fica em `PRAGMA user_version`.
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
     CREATE TABLE videos (
         id             TEXT PRIMARY KEY,
         title          TEXT NOT NULL,
@@ -51,7 +55,20 @@ const MIGRATIONS: &[&str] = &[r#"
         created_at       INTEGER NOT NULL
     );
     CREATE INDEX segment_attempts_video ON segment_attempts(video_id);
-"#];
+"#,
+    r#"
+    CREATE TABLE series (
+        id         TEXT PRIMARY KEY,
+        title      TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    );
+    ALTER TABLE videos ADD COLUMN kind TEXT NOT NULL DEFAULT 'video'
+        CHECK (kind IN ('episode', 'movie', 'video'));
+    ALTER TABLE videos ADD COLUMN series_id TEXT REFERENCES series(id);
+    ALTER TABLE videos ADD COLUMN season INTEGER;
+    ALTER TABLE videos ADD COLUMN episode INTEGER;
+"#,
+];
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -86,6 +103,7 @@ pub struct TrackInput<'a> {
 
 pub struct NewVideo<'a> {
     pub title: &'a str,
+    pub kind: &'a ImportKind,
     pub path: &'a str,
     pub fingerprint: &'a Fingerprint,
     pub en: TrackInput<'a>,
@@ -100,6 +118,7 @@ pub struct StoredTrack {
 
 pub struct VideoRecord {
     pub id: String,
+    /// Título para exibir: em episódios, "Série · T1E02 — título".
     pub title: String,
     pub path: String,
     pub fingerprint: String,
@@ -144,9 +163,62 @@ impl Store {
     pub fn insert_video(&mut self, video: &NewVideo) -> Result<String> {
         let id = uuid::Uuid::new_v4().to_string();
         let tx = self.conn.transaction()?;
+        let (kind, series_id, season, episode) = match video.kind {
+            ImportKind::Episode {
+                series,
+                season,
+                episode,
+            } => {
+                let series_id = match series {
+                    SeriesChoice::Existing(id) => {
+                        let found: Option<String> = tx
+                            .query_row("SELECT id FROM series WHERE id = ?1", [id], |r| r.get(0))
+                            .optional()?;
+                        found.ok_or(StoreError::NotFound)?
+                    }
+                    // Mesmo nome (sem diferenciar maiúsculas) reaproveita a série existente.
+                    SeriesChoice::New(title) => {
+                        let title = title.trim();
+                        let existing: Option<String> = tx
+                            .query_row(
+                                "SELECT id FROM series WHERE lower(title) = lower(?1)",
+                                [title],
+                                |r| r.get(0),
+                            )
+                            .optional()?;
+                        match existing {
+                            Some(id) => id,
+                            None => {
+                                let id = uuid::Uuid::new_v4().to_string();
+                                tx.execute(
+                                    "INSERT INTO series (id, title, created_at) VALUES (?1, ?2, ?3)",
+                                    params![id, title, now()],
+                                )?;
+                                id
+                            }
+                        }
+                    }
+                };
+                ("episode", Some(series_id), Some(*season), Some(*episode))
+            }
+            ImportKind::Movie => ("movie", None, None, None),
+            ImportKind::Video => ("video", None, None, None),
+        };
         tx.execute(
-            "INSERT INTO videos (id, title, path, size_bytes, fingerprint, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![id, video.title, video.path, video.fingerprint.size_bytes, video.fingerprint.hash, now()],
+            "INSERT INTO videos (id, title, path, size_bytes, fingerprint, created_at, kind, series_id, season, episode)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                id,
+                video.title,
+                video.path,
+                video.fingerprint.size_bytes,
+                video.fingerprint.hash,
+                now(),
+                kind,
+                series_id,
+                season,
+                episode
+            ],
         )?;
         let tracks = [(Lang::En, Some(&video.en)), (Lang::PtBr, video.pt.as_ref())];
         for (lang, track) in tracks {
@@ -167,13 +239,36 @@ impl Store {
             "SELECT v.id, v.title, v.path, v.duration_ms, v.last_opened_at,
                     COALESCE(p.position_ms, 0),
                     (SELECT COUNT(*) FROM segment_attempts a WHERE a.video_id = v.id),
-                    (SELECT COUNT(*) FROM segment_attempts a WHERE a.video_id = v.id AND a.understood = 1)
-             FROM videos v LEFT JOIN playback_progress p ON p.video_id = v.id
+                    (SELECT COUNT(*) FROM segment_attempts a WHERE a.video_id = v.id AND a.understood = 1),
+                    v.kind, v.series_id, s.title, v.season, v.episode
+             FROM videos v
+             LEFT JOIN playback_progress p ON p.video_id = v.id
+             LEFT JOIN series s ON s.id = v.series_id
              ORDER BY COALESCE(v.last_opened_at, v.created_at) DESC",
         )?;
         let rows = stmt.query_map([], |r| {
             let path: String = r.get(2)?;
+            let kind = match r.get::<_, String>(8)?.as_str() {
+                "episode" => MediaKind::Episode,
+                "movie" => MediaKind::Movie,
+                _ => MediaKind::Video,
+            };
+            let episode = match (
+                kind,
+                r.get::<_, Option<String>>(9)?,
+                r.get::<_, Option<String>>(10)?,
+            ) {
+                (MediaKind::Episode, Some(series_id), Some(series_title)) => Some(EpisodeInfo {
+                    series_id,
+                    series_title,
+                    season: r.get::<_, Option<u32>>(11)?.unwrap_or(1),
+                    episode: r.get::<_, Option<u32>>(12)?.unwrap_or(1),
+                }),
+                _ => None,
+            };
             Ok(VideoSummary {
+                kind,
+                episode,
                 id: r.get(0)?,
                 title: r.get(1)?,
                 file_found: Path::new(&path).is_file(),
@@ -190,15 +285,34 @@ impl Store {
     }
 
     pub fn get_video(&self, id: &str) -> Result<VideoRecord> {
-        let (title, path, fingerprint) = self
+        let (title, path, fingerprint, series, season, episode): (
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<u32>,
+            Option<u32>,
+        ) = self
             .conn
             .query_row(
-                "SELECT title, path, fingerprint FROM videos WHERE id = ?1",
+                "SELECT v.title, v.path, v.fingerprint, s.title, v.season, v.episode
+                 FROM videos v LEFT JOIN series s ON s.id = v.series_id WHERE v.id = ?1",
                 [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )
             .optional()?
             .ok_or(StoreError::NotFound)?;
+        let title = match (series, season, episode) {
+            (Some(series), Some(season), Some(episode)) => {
+                let code = format!("T{season}E{episode:02}");
+                if title == format!("Episódio {episode}") {
+                    format!("{series} · {code}")
+                } else {
+                    format!("{series} · {code} — {title}")
+                }
+            }
+            _ => title,
+        };
         let en = self.track(id, Lang::En)?.ok_or(StoreError::NotFound)?;
         let pt = self.track(id, Lang::PtBr)?;
         let progress = self
@@ -292,7 +406,13 @@ impl Store {
 
     /// Apaga da biblioteca (com legendas, progresso e respostas). O arquivo de vídeo não é tocado.
     pub fn delete_video(&self, id: &str) -> Result<()> {
-        self.update_one("DELETE FROM videos WHERE id = ?1", [id])
+        self.update_one("DELETE FROM videos WHERE id = ?1", [id])?;
+        // Série sem episódios some junto.
+        self.conn.execute(
+            "DELETE FROM series WHERE id NOT IN (SELECT series_id FROM videos WHERE series_id IS NOT NULL)",
+            [],
+        )?;
+        Ok(())
     }
 
     pub fn relink_video(&self, id: &str, path: &str, fingerprint: &Fingerprint) -> Result<()> {
@@ -349,6 +469,7 @@ mod tests {
         store
             .insert_video(&NewVideo {
                 title,
+                kind: &ImportKind::Video,
                 path: "/videos/ep1.mkv",
                 fingerprint: &fp,
                 en: TrackInput {
@@ -465,6 +586,93 @@ mod tests {
         );
     }
 
+    fn insert_episode(store: &mut Store, series: SeriesChoice, season: u32, episode: u32) -> String {
+        let fp = fp();
+        store
+            .insert_video(&NewVideo {
+                title: "Ep",
+                kind: &ImportKind::Episode {
+                    series,
+                    season,
+                    episode,
+                },
+                path: "/videos/ep.mkv",
+                fingerprint: &fp,
+                en: TrackInput {
+                    original_name: "ep.en.srt",
+                    bytes: b"EN",
+                },
+                pt: None,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn episodios_agrupam_na_mesma_serie_e_filmes_ficam_soltos() {
+        let mut store = Store::open_in_memory().unwrap();
+        insert_episode(&mut store, SeriesChoice::New("Friends".into()), 1, 1);
+        // Mesmo nome com outra caixa reaproveita a série.
+        insert_episode(&mut store, SeriesChoice::New("friends ".into()), 1, 2);
+        let series_id = store.list_videos().unwrap()[0].episode.clone().unwrap().series_id;
+        insert_episode(&mut store, SeriesChoice::Existing(series_id.clone()), 2, 1);
+        let fp = fp();
+        store
+            .insert_video(&NewVideo {
+                title: "Filme",
+                kind: &ImportKind::Movie,
+                path: "/f.mkv",
+                fingerprint: &fp,
+                en: TrackInput {
+                    original_name: "f.srt",
+                    bytes: b"EN",
+                },
+                pt: None,
+            })
+            .unwrap();
+
+        let videos = store.list_videos().unwrap();
+        let episodes: Vec<&EpisodeInfo> = videos.iter().filter_map(|v| v.episode.as_ref()).collect();
+        assert_eq!(episodes.len(), 3);
+        assert!(
+            episodes
+                .iter()
+                .all(|e| e.series_id == series_id && e.series_title == "Friends")
+        );
+        let mut numbers: Vec<(u32, u32)> = episodes.iter().map(|e| (e.season, e.episode)).collect();
+        numbers.sort();
+        assert_eq!(numbers, [(1, 1), (1, 2), (2, 1)]);
+        assert_eq!(videos.iter().filter(|v| v.kind == MediaKind::Movie).count(), 1);
+    }
+
+    #[test]
+    fn serie_inexistente_e_recusada_e_serie_vazia_some() {
+        let mut store = Store::open_in_memory().unwrap();
+        let fp = fp();
+        let missing = store.insert_video(&NewVideo {
+            title: "Ep",
+            kind: &ImportKind::Episode {
+                series: SeriesChoice::Existing("nope".into()),
+                season: 1,
+                episode: 1,
+            },
+            path: "/x.mkv",
+            fingerprint: &fp,
+            en: TrackInput {
+                original_name: "x.srt",
+                bytes: b"EN",
+            },
+            pt: None,
+        });
+        assert!(matches!(missing, Err(StoreError::NotFound)));
+        let id = insert_episode(&mut store, SeriesChoice::New("Solo".into()), 1, 1);
+        store.delete_video(&id).unwrap();
+        let series: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM series", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(series, 0);
+    }
+
     #[test]
     fn falha_no_meio_da_importacao_nao_deixa_lixo() {
         let mut store = Store::open_in_memory().unwrap();
@@ -473,6 +681,7 @@ mod tests {
         let fp = fp();
         let result = store.insert_video(&NewVideo {
             title: "Quebrado",
+            kind: &ImportKind::Video,
             path: "/x.mkv",
             fingerprint: &fp,
             en: TrackInput {

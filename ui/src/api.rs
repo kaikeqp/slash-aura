@@ -1,7 +1,7 @@
 //! Ponte com o lado nativo via `window.__TAURI__` (`withGlobalTauri: true`).
 
 use aura_core::{
-    library::{AttemptRecord, OpenedVideo, StudySettings, VideoSummary},
+    library::{AttemptRecord, ImportKind, OpenedVideo, StudySettings, VideoSummary},
     segmentation::VoiceSimilarity,
     types::Cue,
 };
@@ -39,6 +39,7 @@ struct ImportArgs<'a> {
     en_path: &'a str,
     pt_path: Option<&'a str>,
     title: Option<&'a str>,
+    kind: &'a ImportKind,
 }
 
 /// Importa vídeo (por caminho) e legendas; devolve o id do vídeo.
@@ -47,6 +48,7 @@ pub async fn import_video(
     en_path: &str,
     pt_path: Option<&str>,
     title: Option<&str>,
+    kind: &ImportKind,
 ) -> Result<String, String> {
     call(
         "import_video",
@@ -55,6 +57,7 @@ pub async fn import_video(
             en_path,
             pt_path,
             title,
+            kind,
         },
     )
     .await

@@ -45,6 +45,24 @@ impl Track {
     }
 }
 
+/// Ícones em SVG: glifos de texto (▶, ❚❚) ficam desalinhados conforme a fonte.
+fn play_icon() -> impl IntoView {
+    view! {
+        <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+            <path d="M8 5.5v13l11-6.5z" fill="currentColor"></path>
+        </svg>
+    }
+}
+
+fn pause_icon() -> impl IntoView {
+    view! {
+        <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+            <rect x="6.5" y="5" width="4" height="14" rx="1" fill="currentColor"></rect>
+            <rect x="13.5" y="5" width="4" height="14" rx="1" fill="currentColor"></rect>
+        </svg>
+    }
+}
+
 fn help_label(help: HelpLevel) -> &'static str {
     match help {
         HelpLevel::None => "sem legenda",
@@ -309,6 +327,12 @@ pub fn StudyPlayer(video: Arc<OpenedVideo>, on_back: Callback<()>) -> impl IntoV
         wake();
         if e.key() == "Escape" {
             settings_open.set(false);
+            // Tira o foco do botão que abriu o menu (senão fica o contorno de foco).
+            if let Some(element) = document().active_element()
+                && let Ok(element) = wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(element)
+            {
+                let _ = element.blur();
+            }
             return;
         }
         let event = match e.key().as_str() {
@@ -337,8 +361,7 @@ pub fn StudyPlayer(video: Arc<OpenedVideo>, on_back: Callback<()>) -> impl IntoV
     });
     on_cleanup(move || keys.remove());
 
-    let lines = Memo::new(move |_| {
-        let Some(lang) = mode.get() else { return Vec::new() };
+    let active_text = move |lang: Lang| -> Vec<String> {
         let track = track_of(lang);
         let (t, offset) = (now_ms.get(), track.offset_ms.get());
         track.index.with(|index| {
@@ -347,6 +370,13 @@ pub fn StudyPlayer(video: Arc<OpenedVideo>, on_back: Callback<()>) -> impl IntoV
                 .map(|i| i.active(t, offset).iter().map(|c| c.text.clone()).collect())
                 .unwrap_or_default()
         })
+    };
+    // (legenda principal, legenda secundária). No modo PT, o inglês aparece embaixo, menor,
+    // para ligar a tradução ao que está sendo dito.
+    let lines = Memo::new(move |_| match mode.get() {
+        None => (Vec::new(), Vec::new()),
+        Some(Lang::En) => (active_text(Lang::En), Vec::new()),
+        Some(Lang::PtBr) => (active_text(Lang::PtBr), active_text(Lang::En)),
     });
 
     // Analisa as vozes sempre que vídeo e legenda EN mudam. Uma geração descarta resultados
@@ -530,7 +560,13 @@ pub fn StudyPlayer(video: Arc<OpenedVideo>, on_back: Callback<()>) -> impl IntoV
             ></video>
 
             <div class="subtitle">
-                {move || lines.get().into_iter().map(|line| view! { <p>{line}</p> }).collect_view()}
+                {move || {
+                    let (primary, secondary) = lines.get();
+                    view! {
+                        {primary.into_iter().map(|line| view! { <p>{line}</p> }).collect_view()}
+                        {secondary.into_iter().map(|line| view! { <p class="secondary">{line}</p> }).collect_view()}
+                    }
+                }}
             </div>
 
             <div class="overlay-top" on:click=stop>
@@ -622,7 +658,7 @@ pub fn StudyPlayer(video: Arc<OpenedVideo>, on_back: Callback<()>) -> impl IntoV
                         title="Tocar / pausar (Espaço)"
                         on:click=move |_| dispatch(Event::TogglePause)
                     >
-                        {move || if is_playing() { "❚❚" } else { "▶" }}
+                        {move || if is_playing() { pause_icon().into_any() } else { play_icon().into_any() }}
                     </button>
                     <button class="icon-btn" title="Voltar 5 s (←)" on:click=move |_| seek_by(-(ARROW_STEP_MS as i64))>
                         "↺ 5"
