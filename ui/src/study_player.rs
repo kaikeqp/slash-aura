@@ -5,6 +5,7 @@ use std::{sync::Arc, time::Duration};
 
 use aura_core::{
     cue_lookup::{CueIndex, replay_range},
+    library::{AttemptRecord, OpenedVideo, StudySettings},
     player::{self, Attempt, Effect as Fx, Event, HelpLevel, State},
     segmentation::{self, PauseFrequency, SegmentationParams, Strategy, VoiceSimilarity},
     segments::Segments,
@@ -23,6 +24,8 @@ const ARROW_STEP_MS: u64 = 5_000;
 const REPLAY_LEAD_MS: u64 = 500;
 /// O motor lê o tempo a cada ~15 ms; antecipar evita que a pausa invada a próxima fala.
 const BOUNDARY_LEAD_MS: u64 = 30;
+/// Enquanto o vídeo toca, o progresso é salvo neste intervalo (e também a cada pausa de avaliação).
+const SAVE_EVERY: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy)]
 struct Track {
@@ -31,18 +34,11 @@ struct Track {
 }
 
 impl Track {
-    fn new() -> Self {
+    fn new(cues: Option<Vec<aura_core::types::Cue>>, offset_ms: i64) -> Self {
         Self {
-            index: RwSignal::new(None),
-            offset_ms: RwSignal::new(0),
+            index: RwSignal::new(cues.map(|c| Arc::new(CueIndex::new(c)))),
+            offset_ms: RwSignal::new(offset_ms),
         }
-    }
-}
-
-fn label(lang: Lang) -> &'static str {
-    match lang {
-        Lang::En => "EN",
-        Lang::PtBr => "PT",
     }
 }
 
@@ -59,12 +55,12 @@ fn clock(ms: u64) -> String {
 }
 
 #[component]
-pub fn StudyPlayer() -> impl IntoView {
+pub fn StudyPlayer(video: Arc<OpenedVideo>, on_back: Callback<()>) -> impl IntoView {
     let video_ref = NodeRef::<html::Video>::new();
-    let src = RwSignal::new(None::<String>);
+    let video_id = StoredValue::new(video.id.clone());
     let log = RwSignal::new(Vec::<String>::new());
-    let en = Track::new();
-    let pt = Track::new();
+    let en = Track::new(Some(video.en.cues.clone()), video.en_offset_ms);
+    let pt = Track::new(video.pt.as_ref().map(|t| t.cues.clone()), video.pt_offset_ms);
     let track_of = move |lang: Lang| match lang {
         Lang::En => en,
         Lang::PtBr => pt,
@@ -72,15 +68,18 @@ pub fn StudyPlayer() -> impl IntoView {
     let mode = RwSignal::new(None::<Lang>);
     let now_ms = RwSignal::new(0u64);
     let duration_ms = RwSignal::new(None::<u64>);
-    let strategy = RwSignal::new(Strategy::Scored);
-    let frequency = RwSignal::new(PauseFrequency::More);
+    let settings = video.progress.settings;
+    let strategy = RwSignal::new(settings.strategy);
+    let frequency = RwSignal::new(settings.frequency);
     let state = RwSignal::new(State::start());
     let attempts = RwSignal::new(Vec::<Attempt>::new());
-    let video_path = RwSignal::new(None::<String>);
+    let video_path = RwSignal::new(Some(video.path.clone()));
     // Troca de voz entre falas (análise nativa em segundo plano); vazia até a análise terminar.
     let voices = RwSignal::new(VoiceSimilarity::default());
-    let use_voices = RwSignal::new(true);
-    let voice_status = RwSignal::new(String::from("carregue vídeo e legenda EN"));
+    let use_voices = RwSignal::new(settings.use_voices);
+    let voice_status = RwSignal::new(String::new());
+    // Posição salva da última sessão; aplicada quando os trechos estiverem prontos.
+    let pending_restore = StoredValue::new(Some(video.progress.position_ms).filter(|&p| p > 0));
 
     let push = move |msg: String| log.update(|l| l.push(msg));
 
@@ -111,6 +110,24 @@ pub fn StudyPlayer() -> impl IntoView {
         Some(Segments::new(pauses, duration).with_speech_starts(speech_starts, REPLAY_LEAD_MS))
     });
 
+    let save_progress = move || {
+        let settings = StudySettings {
+            frequency: frequency.get_untracked(),
+            strategy: strategy.get_untracked(),
+            use_voices: use_voices.get_untracked(),
+        };
+        let (id, position, duration) = (
+            video_id.get_value(),
+            now_ms.get_untracked(),
+            duration_ms.get_untracked(),
+        );
+        spawn_local(async move {
+            if let Err(e) = api::save_progress(&id, position, duration, settings).await {
+                push(format!("não consegui salvar o progresso: {e}"));
+            }
+        });
+    };
+
     let apply = move |effects: Vec<Fx>| {
         let Some(video) = video_ref.get_untracked() else {
             return;
@@ -134,6 +151,21 @@ pub fn StudyPlayer() -> impl IntoView {
                         attempt.replays
                     ));
                     attempts.update(|a| a.push(attempt));
+                    if let Some(segs) = segments.get_untracked() {
+                        let record = AttemptRecord {
+                            segment_start_ms: segs.start(attempt.segment),
+                            segment_end_ms: segs.end(attempt.segment),
+                            help_reached: attempt.help_reached,
+                            replays: attempt.replays,
+                            understood: attempt.understood,
+                        };
+                        let id = video_id.get_value();
+                        spawn_local(async move {
+                            if let Err(e) = api::record_attempt(&id, record).await {
+                                push(format!("não consegui registrar a resposta: {e}"));
+                            }
+                        });
+                    }
                 }
             }
         }
@@ -144,8 +176,12 @@ pub fn StudyPlayer() -> impl IntoView {
             return;
         };
         let (next, effects) = player::transition(&state.get_untracked(), event, &segs);
+        let checkpoint = matches!(next, State::Awaiting(_) | State::Finished);
         state.set(next);
         apply(effects);
+        if checkpoint {
+            save_progress();
+        }
     };
 
     // Motor de pausa: lê o tempo do vídeo e dispara o fim do trecho / da fala repetida.
@@ -173,12 +209,47 @@ pub fn StudyPlayer() -> impl IntoView {
         Duration::from_millis(15),
     );
 
-    // Pausas mudaram (legenda carregada, offset EN, estratégia): reancorar no trecho atual.
+    // Retomada: volta ao início (primeira fala) do trecho onde a última sessão parou.
+    Effect::new(move |_| {
+        let Some(segs) = segments.get() else { return };
+        if let Some(position) = pending_restore.get_value() {
+            pending_restore.set_value(None);
+            let i = segs.index_at(position);
+            dispatch(Event::Seek {
+                to_ms: segs.replay_start(i),
+            });
+            push(format!(
+                "retomando do trecho {} ({})",
+                i + 1,
+                clock(segs.start(i))
+            ));
+        }
+    });
+
+    // Pausas mudaram (vozes, estratégia, frequência): reancorar no trecho atual. Lê o tempo do
+    // próprio vídeo, que já reflete um seek recém-feito (o `now_ms` só atualiza no próximo tique).
     Effect::new(move |_| {
         if segments.get().is_some() {
-            dispatch(Event::Resegment {
-                now_ms: now_ms.get_untracked(),
-            });
+            let now = video_ref
+                .get_untracked()
+                .map_or(0, |v| (v.current_time() * 1000.0) as u64);
+            dispatch(Event::Resegment { now_ms: now });
+        }
+    });
+
+    set_interval(
+        move || {
+            if video_ref.get_untracked().is_some_and(|v| !v.paused()) {
+                save_progress();
+            }
+        },
+        SAVE_EVERY,
+    );
+    // Preferências mudaram: salvar (não na primeira execução, que só registra as dependências).
+    Effect::new(move |first: Option<()>| {
+        let _ = (frequency.get(), strategy.get(), use_voices.get());
+        if first.is_some() {
+            save_progress();
         }
     });
 
@@ -272,61 +343,6 @@ pub fn StudyPlayer() -> impl IntoView {
             }
         });
     });
-
-    let pick_video = move |_| {
-        spawn_local(async move {
-            let path = match api::pick_file("Vídeos", &["mp4", "m4v", "mkv", "webm"]).await {
-                Ok(Some(path)) => path,
-                Ok(None) => return,
-                Err(e) => return push(format!("erro no diálogo: {e}")),
-            };
-            push(format!("vídeo: {path}"));
-            match api::media_url(&path).await {
-                Ok(url) => {
-                    state.set(State::start());
-                    mode.set(None);
-                    attempts.set(Vec::new());
-                    duration_ms.set(None);
-                    video_path.set(Some(path));
-                    src.set(Some(url));
-                }
-                Err(e) => push(format!("erro em media_url: {e}")),
-            }
-        });
-    };
-
-    let pick_subtitles = move |lang: Lang| {
-        spawn_local(async move {
-            let path = match api::pick_file("Legendas SRT", &["srt"]).await {
-                Ok(Some(path)) => path,
-                Ok(None) => return,
-                Err(e) => return push(format!("erro no diálogo: {e}")),
-            };
-            match api::load_subtitles(&path).await {
-                Ok(loaded) => {
-                    push(format!(
-                        "legenda {}: {} cues, {}{}, {} aviso(s)",
-                        label(lang),
-                        loaded.cues.len(),
-                        loaded.encoding,
-                        if loaded.had_encoding_errors {
-                            " (com caracteres inválidos)"
-                        } else {
-                            ""
-                        },
-                        loaded.warnings.len()
-                    ));
-                    for warning in &loaded.warnings {
-                        push(format!("  aviso: {warning}"));
-                    }
-                    track_of(lang)
-                        .index
-                        .set(Some(Arc::new(CueIndex::new(loaded.cues))));
-                }
-                Err(e) => push(format!("erro na legenda {}: {e}", label(lang))),
-            }
-        });
-    };
 
     let status = move || {
         let segs = segments.get()?;
@@ -425,11 +441,17 @@ pub fn StudyPlayer() -> impl IntoView {
         format!("Mais ajuda → {} (L)", help_label(current.cycled()))
     };
 
+    let back = move |_| {
+        save_progress();
+        on_back.run(());
+    };
+    let title = video.title.clone();
+    let src = video.media_url.clone();
+
     view! {
         <div class="toolbar">
-            <button on:click=pick_video>"Escolher vídeo"</button>
-            <button on:click=move |_| pick_subtitles(Lang::En)>"Legenda EN…"</button>
-            <button on:click=move |_| pick_subtitles(Lang::PtBr)>"Legenda PT…"</button>
+            <button on:click=back>"← Biblioteca"</button>
+            <strong class="title">{title}</strong>
             <span class="spacer"></span>
             "Pausas: "
             <button class:active=move || strategy.get() == Strategy::Scored on:click=move |_| strategy.set(Strategy::Scored)>
@@ -459,7 +481,7 @@ pub fn StudyPlayer() -> impl IntoView {
         <div class="stage">
             <video
                 node_ref=video_ref
-                src=move || src.get()
+                src=src
                 on:click=move |_| dispatch(Event::TogglePause)
                 on:loadedmetadata=move |_| {
                     if let Some(v) = video_ref.get() {

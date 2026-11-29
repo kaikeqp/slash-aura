@@ -1,8 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/analysis", "crates/media-server", "src-tauri", "ui"]
+members = ["crates/core", "crates/analysis", "crates/media-server", "crates/store", "src-tauri", "ui"]
 # `ui` só compila para wasm32 (via Trunk); fora do build nativo padrão.
-default-members = ["crates/core", "crates/analysis", "crates/media-server", "src-tauri"]
+default-members = ["crates/core", "crates/analysis", "crates/media-server", "crates/store", "src-tauri"]
 
 [workspace.package]
 edition = "2024"

@@ -1,7 +1,11 @@
 //! Ponte com o lado nativo via `window.__TAURI__` (`withGlobalTauri: true`).
 
-use aura_core::{segmentation::VoiceSimilarity, srt::LoadedSubtitles, types::Cue};
-use serde::Serialize;
+use aura_core::{
+    library::{AttemptRecord, OpenedVideo, StudySettings, VideoSummary},
+    segmentation::VoiceSimilarity,
+    types::Cue,
+};
+use serde::{Serialize, de::DeserializeOwned};
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen]
@@ -10,27 +14,111 @@ extern "C" {
     async fn invoke(cmd: &str, args: JsValue) -> Result<JsValue, JsValue>;
 }
 
-#[derive(Serialize)]
-struct PathArgs<'a> {
-    path: &'a str,
-}
-
-/// URL do servidor HTTP local do app (com Range) para o arquivo.
-pub async fn media_url(path: &str) -> Result<String, String> {
-    let args = serde_wasm_bindgen::to_value(&PathArgs { path }).map_err(|e| e.to_string())?;
-    let result = invoke("media_url", args).await.map_err(|e| format!("{e:?}"))?;
-    result
-        .as_string()
-        .ok_or_else(|| "resposta inesperada de media_url".into())
-}
-
-/// Lê e normaliza um SRT no lado nativo.
-pub async fn load_subtitles(path: &str) -> Result<LoadedSubtitles, String> {
-    let args = serde_wasm_bindgen::to_value(&PathArgs { path }).map_err(|e| e.to_string())?;
-    let result = invoke("load_subtitles", args)
+/// Chama um comando Tauri. Os nomes dos argumentos chegam ao Rust em snake_case a partir do
+/// camelCase do JS, por isso os structs de argumentos usam `rename_all = "camelCase"`.
+async fn call<T: DeserializeOwned>(cmd: &str, args: &impl Serialize) -> Result<T, String> {
+    let args = serde_wasm_bindgen::to_value(args).map_err(|e| e.to_string())?;
+    let result = invoke(cmd, args)
         .await
         .map_err(|e| e.as_string().unwrap_or_else(|| format!("{e:?}")))?;
     serde_wasm_bindgen::from_value(result).map_err(|e| e.to_string())
+}
+
+#[derive(Serialize)]
+struct NoArgs {}
+
+#[derive(Serialize)]
+struct IdArgs<'a> {
+    id: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportArgs<'a> {
+    video_path: &'a str,
+    en_path: &'a str,
+    pt_path: Option<&'a str>,
+    title: Option<&'a str>,
+}
+
+/// Importa vídeo (por caminho) e legendas; devolve o id do vídeo.
+pub async fn import_video(
+    video_path: &str,
+    en_path: &str,
+    pt_path: Option<&str>,
+    title: Option<&str>,
+) -> Result<String, String> {
+    call(
+        "import_video",
+        &ImportArgs {
+            video_path,
+            en_path,
+            pt_path,
+            title,
+        },
+    )
+    .await
+}
+
+pub async fn list_videos() -> Result<Vec<VideoSummary>, String> {
+    call("list_videos", &NoArgs {}).await
+}
+
+pub async fn open_video(id: &str) -> Result<OpenedVideo, String> {
+    call("open_video", &IdArgs { id }).await
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProgressArgs<'a> {
+    id: &'a str,
+    position_ms: u64,
+    duration_ms: Option<u64>,
+    settings: StudySettings,
+}
+
+pub async fn save_progress(
+    id: &str,
+    position_ms: u64,
+    duration_ms: Option<u64>,
+    settings: StudySettings,
+) -> Result<(), String> {
+    call(
+        "save_progress",
+        &ProgressArgs {
+            id,
+            position_ms,
+            duration_ms,
+            settings,
+        },
+    )
+    .await
+}
+
+#[derive(Serialize)]
+struct AttemptArgs<'a> {
+    id: &'a str,
+    attempt: AttemptRecord,
+}
+
+pub async fn record_attempt(id: &str, attempt: AttemptRecord) -> Result<(), String> {
+    call("record_attempt", &AttemptArgs { id, attempt }).await
+}
+
+pub async fn delete_video(id: &str) -> Result<(), String> {
+    call("delete_video", &IdArgs { id }).await
+}
+
+#[derive(Serialize)]
+struct RelinkArgs<'a> {
+    id: &'a str,
+    path: &'a str,
+    force: bool,
+}
+
+/// `Err("DIFFERENT_FILE")` quando o novo arquivo não parece o mesmo vídeo e `force` é falso.
+pub async fn relink_video(id: &str, path: &str, force: bool) -> Result<(), String> {
+    call("relink_video", &RelinkArgs { id, path, force }).await
 }
 
 #[derive(Serialize)]
@@ -47,16 +135,15 @@ pub async fn analyze_voices(
     cues: &[Cue],
     offset_ms: i64,
 ) -> Result<VoiceSimilarity, String> {
-    let args = serde_wasm_bindgen::to_value(&AnalyzeArgs {
-        video_path,
-        cues,
-        offset_ms,
-    })
-    .map_err(|e| e.to_string())?;
-    let result = invoke("analyze_voices", args)
-        .await
-        .map_err(|e| e.as_string().unwrap_or_else(|| format!("{e:?}")))?;
-    serde_wasm_bindgen::from_value(result).map_err(|e| e.to_string())
+    call(
+        "analyze_voices",
+        &AnalyzeArgs {
+            video_path,
+            cues,
+            offset_ms,
+        },
+    )
+    .await
 }
 
 #[derive(Serialize)]
@@ -79,16 +166,12 @@ struct Filter<'a> {
 
 /// Abre o diálogo nativo de arquivo filtrando por extensão. `None` se o usuário cancelar.
 pub async fn pick_file(name: &str, extensions: &[&str]) -> Result<Option<String>, String> {
-    let args = OpenArgs {
-        options: OpenOptions {
-            multiple: false,
-            directory: false,
-            filters: [Filter { name, extensions }],
-        },
+    let options = OpenOptions {
+        multiple: false,
+        directory: false,
+        filters: [Filter { name, extensions }],
     };
-    let args = serde_wasm_bindgen::to_value(&args).map_err(|e| e.to_string())?;
-    let result = invoke("plugin:dialog|open", args)
-        .await
-        .map_err(|e| format!("{e:?}"))?;
-    Ok(result.as_string())
+    call::<Option<String>>("plugin:dialog|open", &OpenArgs { options }).await
 }
+
+pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "m4v", "mkv", "webm"];

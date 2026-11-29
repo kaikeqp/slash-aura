@@ -2,6 +2,7 @@
 
 pub mod cue_lookup;
 pub mod encoding;
+pub mod library;
 pub mod player;
 pub mod segmentation;
 pub mod segments;
