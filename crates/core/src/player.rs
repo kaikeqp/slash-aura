@@ -13,10 +13,20 @@ pub enum HelpLevel {
 }
 
 impl HelpLevel {
+    /// Próximo nível no "Não entendi": sem legenda → EN → PT (e fica no PT).
     pub fn raised(self) -> Self {
         match self {
             Self::None => Self::En,
             Self::En | Self::Pt => Self::Pt,
+        }
+    }
+
+    /// Próximo nível no "Mais ajuda": sem legenda → EN → PT → sem legenda.
+    pub fn cycled(self) -> Self {
+        match self {
+            Self::None => Self::En,
+            Self::En => Self::Pt,
+            Self::Pt => Self::None,
         }
     }
 
@@ -33,8 +43,11 @@ impl HelpLevel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Study {
     pub segment: usize,
+    /// Legenda da reprodução atual.
     pub help: HelpLevel,
     pub replays: u32,
+    /// Maior ajuda usada neste trecho (o que vai para o registro da tentativa).
+    pub max_help: HelpLevel,
 }
 
 impl Study {
@@ -43,6 +56,15 @@ impl Study {
             segment,
             help: HelpLevel::None,
             replays: 0,
+            max_help: HelpLevel::None,
+        }
+    }
+
+    fn with_help(self, help: HelpLevel) -> Self {
+        Self {
+            help,
+            max_help: self.max_help.max(help),
+            ..self
         }
     }
 }
@@ -72,13 +94,16 @@ pub enum Event {
     /// Seguir sem afirmar que entendeu.
     Continue,
     RepeatSegment,
+    /// Repetir o trecho com uma legenda escolhida (as opções do "Não entendi").
+    RepeatWith(HelpLevel),
     /// `range` vem de `cue_lookup::replay_range` (fala + margem, já com offset).
     ReplayLastCue {
         now_ms: u64,
         range: (u64, u64),
     },
     CueReplayEnd,
-    RaiseHelp,
+    /// "Mais ajuda": troca a legenda em ciclo, sem voltar o vídeo.
+    CycleHelp,
     TogglePause,
     /// Navegação manual (setas, linha do tempo). Ignorada no painel de avaliação.
     Seek {
@@ -140,13 +165,8 @@ pub fn transition(state: &State, event: Event, segments: &Segments) -> (State, V
         (Playing(s), Event::SegmentEnd) => (Awaiting(*s), vec![Pause]),
         (Awaiting(s), Event::Understood) => advance(s, true, segments),
         (Awaiting(s), Event::Continue) => advance(s, false, segments),
-        (Awaiting(s), Event::NotUnderstood) => replay(
-            Study {
-                help: s.help.raised(),
-                ..*s
-            },
-            segments,
-        ),
+        (Awaiting(s), Event::NotUnderstood) => replay(s.with_help(s.help.raised()), segments),
+        (Awaiting(s), Event::RepeatWith(help)) => replay(s.with_help(help), segments),
         (Awaiting(s) | Playing(s), Event::RepeatSegment) => replay(*s, segments),
 
         (Playing(_) | Awaiting(_) | Paused(_), Event::ReplayLastCue { now_ms, range }) => (
@@ -185,18 +205,12 @@ pub fn transition(state: &State, event: Event, segments: &Segments) -> (State, V
             ((**resume).clone(), vec![Seek(*return_ms), after])
         }
 
-        (Playing(s), Event::RaiseHelp) => {
-            let s = Study {
-                help: s.help.raised(),
-                ..*s
-            };
+        (Playing(s), Event::CycleHelp) => {
+            let s = s.with_help(s.help.cycled());
             (Playing(s), vec![ShowSubtitle(s.help.subtitle())])
         }
-        (Awaiting(s), Event::RaiseHelp) => {
-            let s = Study {
-                help: s.help.raised(),
-                ..*s
-            };
+        (Awaiting(s), Event::CycleHelp) => {
+            let s = s.with_help(s.help.cycled());
             (Awaiting(s), vec![ShowSubtitle(s.help.subtitle())])
         }
 
@@ -235,7 +249,7 @@ pub fn transition(state: &State, event: Event, segments: &Segments) -> (State, V
 fn advance(s: &Study, understood: bool, segments: &Segments) -> (State, Vec<Effect>) {
     let attempt = Attempt {
         segment: s.segment,
-        help_reached: s.help,
+        help_reached: s.max_help,
         replays: s.replays,
         understood,
     };
@@ -286,11 +300,13 @@ mod tests {
         Segments::new([10_000, 30_000], 60_000)
     }
 
+    /// Trecho em que a maior ajuda usada é a atual.
     fn study(segment: usize, help: HelpLevel, replays: u32) -> Study {
         Study {
             segment,
             help,
             replays,
+            max_help: help,
         }
     }
 
@@ -432,12 +448,48 @@ mod tests {
     }
 
     #[test]
-    fn mais_ajuda_troca_a_legenda_sem_seek() {
-        let (state, effects) = go(Playing(study(0, H::None, 0)), Event::RaiseHelp);
+    fn mais_ajuda_cicla_sem_legenda_en_pt_e_volta_sem_seek() {
+        let (state, effects) = go(Playing(study(0, H::None, 0)), Event::CycleHelp);
         assert_eq!(state, Playing(study(0, H::En, 0)));
         assert_eq!(effects, [ShowSubtitle(Some(Lang::En))]);
-        let (state, _) = go(Awaiting(study(0, H::En, 0)), Event::RaiseHelp);
+        let (state, _) = go(Awaiting(study(0, H::En, 0)), Event::CycleHelp);
         assert_eq!(state, Awaiting(study(0, H::Pt, 0)));
+        // Depois do PT volta para sem legenda, mas o registro lembra que o PT foi usado.
+        let (state, effects) = go(Playing(study(0, H::Pt, 0)), Event::CycleHelp);
+        assert_eq!(effects, [ShowSubtitle(None)]);
+        assert_eq!(
+            state.study().map(|s| (s.help, s.max_help)),
+            Some((H::None, H::Pt))
+        );
+    }
+
+    #[test]
+    fn nao_entendi_permite_escolher_a_legenda_do_replay() {
+        for (help, subtitle) in [
+            (H::None, None),
+            (H::En, Some(Lang::En)),
+            (H::Pt, Some(Lang::PtBr)),
+        ] {
+            let (state, effects) = go(Awaiting(study(1, H::En, 1)), Event::RepeatWith(help));
+            assert_eq!(state.study().map(|s| (s.help, s.replays)), Some((help, 2)));
+            assert_eq!(effects, [Seek(10_000), ShowSubtitle(subtitle), Play]);
+        }
+    }
+
+    #[test]
+    fn tentativa_registra_a_maior_ajuda_usada_mesmo_se_voltou_para_sem_legenda() {
+        // Viu com PT e depois escolheu repetir sem legenda antes de dizer "Entendi".
+        let (state, _) = go(Awaiting(study(0, H::Pt, 2)), Event::RepeatWith(H::None));
+        let (state, _) = transition(&state, Event::SegmentEnd, &segs());
+        let (_, effects) = transition(&state, Event::Understood, &segs());
+        assert!(matches!(
+            effects[0],
+            RecordAttempt(Attempt {
+                help_reached: H::Pt,
+                replays: 3,
+                ..
+            })
+        ));
     }
 
     #[test]

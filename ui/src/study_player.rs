@@ -46,6 +46,14 @@ fn label(lang: Lang) -> &'static str {
     }
 }
 
+fn help_label(help: HelpLevel) -> &'static str {
+    match help {
+        HelpLevel::None => "sem legenda",
+        HelpLevel::En => "legenda EN",
+        HelpLevel::Pt => "legenda PT",
+    }
+}
+
 fn clock(ms: u64) -> String {
     format!("{:02}:{:02}.{}", ms / 60_000, ms / 1000 % 60, ms % 1000 / 100)
 }
@@ -65,7 +73,7 @@ pub fn StudyPlayer() -> impl IntoView {
     let now_ms = RwSignal::new(0u64);
     let duration_ms = RwSignal::new(None::<u64>);
     let strategy = RwSignal::new(Strategy::Scored);
-    let frequency = RwSignal::new(PauseFrequency::Normal);
+    let frequency = RwSignal::new(PauseFrequency::More);
     let state = RwSignal::new(State::start());
     let attempts = RwSignal::new(Vec::<Attempt>::new());
     let video_path = RwSignal::new(None::<String>);
@@ -203,7 +211,7 @@ pub fn StudyPlayer() -> impl IntoView {
             "n" | "N" => Event::NotUnderstood,
             "c" | "C" => Event::Continue,
             "r" | "R" => Event::RepeatSegment,
-            "l" | "L" => Event::RaiseHelp,
+            "l" | "L" => Event::CycleHelp,
             "f" | "F" => {
                 e.prevent_default();
                 return replay_last_cue();
@@ -348,19 +356,30 @@ pub fn StudyPlayer() -> impl IntoView {
 
     let panel = move || match state.get() {
         State::Awaiting(s) => {
-            let not_understood = match s.help {
-                HelpLevel::None => "Não entendi → ver com legenda EN (N)",
-                HelpLevel::En => "Ainda não → ver com legenda PT (N)",
-                HelpLevel::Pt => "Repetir com PT (N)",
+            // A sugestão (tecla N) segue a ordem sem legenda → EN → PT; as outras ficam à mão.
+            let suggested = s.help.raised();
+            let repeat_button = move |help: HelpLevel| {
+                let is_suggested = help == suggested;
+                view! {
+                    <button class:suggested=is_suggested on:click=move |_| dispatch(Event::RepeatWith(help))>
+                        {help_label(help)}
+                        {is_suggested.then_some(" (N)")}
+                    </button>
+                }
             };
             Some(
                 view! {
                     <div class="panel">
                         <strong>"Entendeu este trecho?"</strong>
                         <button class="primary" on:click=move |_| dispatch(Event::Understood)>"Entendi (Enter)"</button>
-                        <button on:click=move |_| dispatch(Event::NotUnderstood)>{not_understood}</button>
+                        <span class="group">
+                            "Não entendi, repetir: "
+                            {repeat_button(HelpLevel::None)}
+                            {repeat_button(HelpLevel::En)}
+                            {repeat_button(HelpLevel::Pt)}
+                        </span>
                         <button on:click=move |_| replay_last_cue()>"Última fala (F)"</button>
-                        <Show when=move || s.help == HelpLevel::Pt>
+                        <Show when=move || s.max_help == HelpLevel::Pt>
                             <button on:click=move |_| dispatch(Event::Continue)>"Continuar sem entender (C)"</button>
                         </Show>
                     </div>
@@ -400,19 +419,10 @@ pub fn StudyPlayer() -> impl IntoView {
         format!("{:.3}%", ms as f64 * 100.0 / duration as f64)
     };
 
-    let offset_row = move |lang: Lang| {
-        let offset = track_of(lang).offset_ms;
-        let nudge = move |delta: i64| offset.update(|o| *o += delta);
-        view! {
-            <span class="offset">
-                "Offset " {label(lang)} ": " {move || offset.get()} " ms "
-                <button on:click=move |_| nudge(-1000)>"−1 s"</button>
-                <button on:click=move |_| nudge(-100)>"−100"</button>
-                <button on:click=move |_| nudge(100)>"+100"</button>
-                <button on:click=move |_| nudge(1000)>"+1 s"</button>
-                <button on:click=move |_| offset.set(0)>"0"</button>
-            </span>
-        }
+    // "Mais ajuda" mostra para qual legenda vai trocar (sem legenda → EN → PT → sem legenda).
+    let next_help = move || {
+        let current = state.with(|s| s.study().map_or(HelpLevel::None, |s| s.help));
+        format!("Mais ajuda → {} (L)", help_label(current.cycled()))
     };
 
     view! {
@@ -496,11 +506,10 @@ pub fn StudyPlayer() -> impl IntoView {
             <button on:click=move |_| seek_by(ARROW_STEP_MS as i64)>"+5 s (→)"</button>
             <button on:click=move |_| dispatch(Event::RepeatSegment)>"Repetir trecho (R)"</button>
             <button on:click=move |_| replay_last_cue()>"Última fala (F)"</button>
-            <button on:click=move |_| dispatch(Event::RaiseHelp)>"Mais ajuda (L)"</button>
+            <button on:click=move |_| dispatch(Event::CycleHelp)>{next_help}</button>
             <span class="clock">{move || clock(now_ms.get())}</span>
         </div>
         <div class="status">{status}</div>
-        <div class="toolbar">{offset_row(Lang::En)} {offset_row(Lang::PtBr)}</div>
         <ul class="log">
             {move || log.get().into_iter().rev().map(|l| view! { <li>{l}</li> }).collect_view()}
         </ul>

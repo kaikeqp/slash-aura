@@ -3,7 +3,6 @@ h1 { font-size: 18px; margin: 0 0 8px; }
 .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin: 6px 0; }
 button { padding: 8px 12px; }
 button.active { background: #7c5cff; color: #fff; border-color: #7c5cff; }
-.offset { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-left: 12px; }
 .stage { position: relative; }
 video { display: block; width: 100%; max-height: 60vh; background: #000; }
 /* Acima da barra de controles nativa do <video>. */
@@ -27,3 +26,5 @@ video { display: block; width: 100%; max-height: 60vh; background: #000; }
 button.primary { background: #7c5cff; color: #fff; border-color: #7c5cff; font-weight: 600; }
 video { cursor: pointer; }
 .spacer-small { width: 16px; }
+.panel .group { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+button.suggested { border: 2px solid #7c5cff; font-weight: 600; }
