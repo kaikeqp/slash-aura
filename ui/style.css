@@ -26,3 +26,4 @@ video { display: block; width: 100%; max-height: 60vh; background: #000; }
 }
 button.primary { background: #7c5cff; color: #fff; border-color: #7c5cff; font-weight: 600; }
 video { cursor: pointer; }
+.spacer-small { width: 16px; }

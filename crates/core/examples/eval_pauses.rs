@@ -1,8 +1,8 @@
 //! Relatório de segmentação para revisão humana:
-//! `cargo run -p aura-core --example eval_pauses -- legenda_en.srt <duração_em_s> [--csv saida.csv]`
+//! `cargo run -p aura-core --example eval_pauses -- legenda_en.srt <duração_em_s> [--freq menos|normal|mais] [--csv saida.csv]`
 
 use aura_core::{
-    segmentation::{Candidate, Reason, SegmentationParams, Strategy, plan},
+    segmentation::{Candidate, PauseFrequency, Reason, SegmentationParams, Strategy, plan},
     srt,
     types::Cue,
 };
@@ -10,16 +10,22 @@ use aura_core::{
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [path, duration_s, rest @ ..] = args.as_slice() else {
-        panic!("uso: eval_pauses <legenda_en.srt> <duração_em_s> [--csv saida.csv]");
+        panic!(
+            "uso: eval_pauses <legenda_en.srt> <duração_em_s> [--freq menos|normal|mais] [--csv saida.csv]"
+        );
     };
     let duration_ms = (duration_s.parse::<f64>().expect("duração inválida") * 1000.0) as u64;
-    let csv_path = match rest {
-        [flag, file] if flag == "--csv" => Some(file.as_str()),
-        _ => None,
+    let option = |name: &str| rest.iter().position(|a| a == name).and_then(|i| rest.get(i + 1));
+    let csv_path = option("--csv");
+    let frequency = match option("--freq").map(String::as_str) {
+        Some("menos") => PauseFrequency::Fewer,
+        Some("mais") => PauseFrequency::More,
+        _ => PauseFrequency::Normal,
     };
+    println!("frequência: {frequency:?}");
     let loaded = srt::load(&std::fs::read(path).expect("não consegui ler a legenda")).expect("SRT inválido");
     let cues = loaded.cues;
-    let params = SegmentationParams::default();
+    let params = SegmentationParams::for_frequency(frequency);
     let mut csv = String::from("estrategia,pausa_ms,pausa,trecho_s,score,motivos,fala_antes,fala_depois\n");
 
     for strategy in [Strategy::GapOnly, Strategy::Scored] {

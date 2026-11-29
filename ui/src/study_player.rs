@@ -6,7 +6,7 @@ use std::{sync::Arc, time::Duration};
 use aura_core::{
     cue_lookup::{CueIndex, replay_range},
     player::{self, Attempt, Effect as Fx, Event, HelpLevel, State},
-    segmentation::{self, SegmentationParams, Strategy},
+    segmentation::{self, PauseFrequency, SegmentationParams, Strategy},
     segments::Segments,
     types::Lang,
 };
@@ -65,6 +65,7 @@ pub fn StudyPlayer() -> impl IntoView {
     let now_ms = RwSignal::new(0u64);
     let duration_ms = RwSignal::new(None::<u64>);
     let strategy = RwSignal::new(Strategy::Scored);
+    let frequency = RwSignal::new(PauseFrequency::Normal);
     let state = RwSignal::new(State::start());
     let attempts = RwSignal::new(Vec::<Attempt>::new());
 
@@ -81,7 +82,7 @@ pub fn StudyPlayer() -> impl IntoView {
                     offset,
                     duration,
                     strategy.get(),
-                    &SegmentationParams::default(),
+                    &SegmentationParams::for_frequency(frequency.get()),
                 )
                 .into_iter()
                 .map(|c| c.at_ms)
@@ -391,6 +392,18 @@ pub fn StudyPlayer() -> impl IntoView {
             <button class:active=move || strategy.get() == Strategy::GapOnly on:click=move |_| strategy.set(Strategy::GapOnly)>
                 "Só lacuna"
             </button>
+            <span class="spacer-small"></span>
+            "Perguntas: "
+            {[(PauseFrequency::Fewer, "Menos"), (PauseFrequency::Normal, "Normal"), (PauseFrequency::More, "Mais")]
+                .into_iter()
+                .map(|(value, text)| {
+                    view! {
+                        <button class:active=move || frequency.get() == value on:click=move |_| frequency.set(value)>
+                            {text}
+                        </button>
+                    }
+                })
+                .collect_view()}
         </div>
         <div class="stage">
             <video

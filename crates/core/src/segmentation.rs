@@ -70,6 +70,37 @@ impl Default for SegmentationParams {
     }
 }
 
+/// Preferência do usuário: quantas vezes o app pergunta "entendeu?".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PauseFrequency {
+    Fewer,
+    Normal,
+    More,
+}
+
+impl SegmentationParams {
+    /// Perfis prontos: mudam o quanto de fala cabe confortavelmente num trecho e o custo de pausar.
+    pub fn for_frequency(frequency: PauseFrequency) -> Self {
+        let base = Self::default();
+        match frequency {
+            PauseFrequency::Normal => base,
+            PauseFrequency::More => Self {
+                short_speech_ms: 4_000,
+                comfort_speech_ms: 10_000,
+                soft_max_speech_ms: 20_000,
+                pause_cost: 15.0,
+                ..base
+            },
+            PauseFrequency::Fewer => Self {
+                comfort_speech_ms: 35_000,
+                soft_max_speech_ms: 55_000,
+                pause_cost: 35.0,
+                ..base
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Reason {
@@ -457,6 +488,33 @@ mod tests {
         let last = chosen.last().unwrap();
         assert!(last.reasons.contains(&Reason::EndOfDialogue));
         assert!(last.at_ms < 21_000);
+    }
+
+    #[test]
+    fn perfil_de_frequencia_muda_a_quantidade_de_pausas() {
+        // 4 min de diálogo encostado, com ponto final em toda fala.
+        let cues: Vec<Cue> = (0..60)
+            .map(|i| speech(i + 1, 5.0 + i as f64 * 4.0, 9.0 + i as f64 * 4.0, "Sentence."))
+            .collect();
+        let count = |f| {
+            plan(
+                &cues,
+                0,
+                260_000,
+                Strategy::Scored,
+                &SegmentationParams::for_frequency(f),
+            )
+            .len()
+        };
+        let (fewer, normal, more) = (
+            count(PauseFrequency::Fewer),
+            count(PauseFrequency::Normal),
+            count(PauseFrequency::More),
+        );
+        assert!(
+            fewer < normal && normal < more,
+            "menos {fewer}, normal {normal}, mais {more}"
+        );
     }
 
     #[test]
