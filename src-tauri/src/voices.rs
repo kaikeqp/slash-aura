@@ -13,7 +13,7 @@ use aura_core::{segmentation::VoiceSimilarity, types::Cue};
 use tauri::Manager;
 
 /// Mude quando o algoritmo mudar, para invalidar caches antigos.
-const ANALYSIS_VERSION: u32 = 1;
+const ANALYSIS_VERSION: u32 = 2;
 
 /// Semelhança de voz entre falas consecutivas da legenda EN (roda fora da thread da UI).
 #[tauri::command]

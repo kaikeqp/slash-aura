@@ -146,8 +146,26 @@ pub enum Reason {
 
 /// Semelhança (cosseno) entre a voz de cada fala e a da fala anterior, indexada pelo `seq` da fala.
 /// Vem da análise de áudio (crate `analysis`); vazia quando não há análise.
+///
+/// Serializa como lista de pares `[seq, semelhança]`: num mapa JSON a chave numérica vira texto,
+/// e o `serde-wasm-bindgen` da UI não a converte de volta para número.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(from = "Vec<(u32, f32)>", into = "Vec<(u32, f32)>")]
 pub struct VoiceSimilarity(pub HashMap<u32, f32>);
+
+impl From<Vec<(u32, f32)>> for VoiceSimilarity {
+    fn from(pairs: Vec<(u32, f32)>) -> Self {
+        Self(pairs.into_iter().collect())
+    }
+}
+
+impl From<VoiceSimilarity> for Vec<(u32, f32)> {
+    fn from(voices: VoiceSimilarity) -> Self {
+        let mut pairs: Vec<(u32, f32)> = voices.0.into_iter().collect();
+        pairs.sort_by_key(|&(seq, _)| seq);
+        pairs
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -669,6 +687,14 @@ mod tests {
         let voices = VoiceSimilarity((2..=10).map(|seq| (seq, 0.3)).collect());
         let with = candidates_with_voices(&cues, 0, 120_000, Strategy::GapOnly, &params(), &voices);
         assert_eq!(with, candidates(&cues, 0, 120_000, Strategy::GapOnly, &params()));
+    }
+
+    #[test]
+    fn semelhanca_de_voz_serializa_sem_chaves_numericas_em_texto() {
+        let voices = VoiceSimilarity([(12, 0.5), (3, 0.9)].into_iter().collect());
+        let json = serde_json::to_string(&voices).unwrap();
+        assert_eq!(json, "[[3,0.9],[12,0.5]]");
+        assert_eq!(serde_json::from_str::<VoiceSimilarity>(&json).unwrap(), voices);
     }
 
     #[test]
