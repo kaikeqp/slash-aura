@@ -22,6 +22,8 @@ pub struct VideoSummary {
     pub understood: u32,
     /// Segundos desde 1970.
     pub last_opened_at: Option<i64>,
+    /// URL da miniatura servida pelo servidor de mídia local, quando já existe.
+    pub thumbnail_url: Option<String>,
 }
 
 /// Preferências de estudo guardadas por vídeo.

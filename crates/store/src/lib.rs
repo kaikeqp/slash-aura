@@ -180,6 +180,7 @@ impl Store {
                 path,
                 duration_ms: r.get(3)?,
                 last_opened_at: r.get(4)?,
+                thumbnail_url: None,
                 position_ms: r.get(5)?,
                 attempts: r.get(6)?,
                 understood: r.get(7)?,

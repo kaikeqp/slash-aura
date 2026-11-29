@@ -26,6 +26,9 @@ const REPLAY_LEAD_MS: u64 = 500;
 const BOUNDARY_LEAD_MS: u64 = 30;
 /// Enquanto o vídeo toca, o progresso é salvo neste intervalo (e também a cada pausa de avaliação).
 const SAVE_EVERY: Duration = Duration::from_secs(5);
+/// Sem mexer o mouse por este tempo enquanto toca, os controles somem (modo cinema).
+const IDLE_AFTER_MS: f64 = 2_500.0;
+const TOAST_FOR: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Copy)]
 struct Track {
@@ -51,14 +54,13 @@ fn help_label(help: HelpLevel) -> &'static str {
 }
 
 fn clock(ms: u64) -> String {
-    format!("{:02}:{:02}.{}", ms / 60_000, ms / 1000 % 60, ms % 1000 / 100)
+    format!("{}:{:02}", ms / 60_000, ms / 1000 % 60)
 }
 
 #[component]
 pub fn StudyPlayer(video: Arc<OpenedVideo>, on_back: Callback<()>) -> impl IntoView {
     let video_ref = NodeRef::<html::Video>::new();
     let video_id = StoredValue::new(video.id.clone());
-    let log = RwSignal::new(Vec::<String>::new());
     let en = Track::new(Some(video.en.cues.clone()), video.en_offset_ms);
     let pt = Track::new(video.pt.as_ref().map(|t| t.cues.clone()), video.pt_offset_ms);
     let track_of = move |lang: Lang| match lang {
@@ -78,10 +80,30 @@ pub fn StudyPlayer(video: Arc<OpenedVideo>, on_back: Callback<()>) -> impl IntoV
     let voices = RwSignal::new(VoiceSimilarity::default());
     let use_voices = RwSignal::new(settings.use_voices);
     let voice_status = RwSignal::new(String::new());
+    let voice_busy = RwSignal::new(false);
+    // Interface: controles somem enquanto o vídeo toca sem o mouse se mexer; avisos em "toast".
+    let idle = RwSignal::new(false);
+    let last_activity = StoredValue::new(js_sys::Date::now());
+    let settings_open = RwSignal::new(false);
+    let toast = RwSignal::new(None::<String>);
+    let toast_generation = StoredValue::new(0u32);
     // Posição salva da última sessão; aplicada quando os trechos estiverem prontos.
     let pending_restore = StoredValue::new(Some(video.progress.position_ms).filter(|&p| p > 0));
 
-    let push = move |msg: String| log.update(|l| l.push(msg));
+    // Mostra um aviso por alguns segundos (um aviso novo substitui o anterior).
+    let push = move |msg: String| {
+        let current = toast_generation.get_value() + 1;
+        toast_generation.set_value(current);
+        toast.set(Some(msg));
+        set_timeout(
+            move || {
+                if toast_generation.get_value() == current {
+                    toast.set(None);
+                }
+            },
+            TOAST_FOR,
+        );
+    };
 
     // Pausas calculadas no próprio WASM a partir da legenda inglesa (com o offset EN).
     let segments = Memo::new(move |_| {
@@ -139,17 +161,6 @@ pub fn StudyPlayer(video: Arc<OpenedVideo>, on_back: Callback<()>) -> impl IntoV
                 Fx::Pause => drop(video.pause()),
                 Fx::ShowSubtitle(lang) => mode.set(lang),
                 Fx::RecordAttempt(attempt) => {
-                    push(format!(
-                        "trecho {}: {} (ajuda {:?}, {} repetição(ões))",
-                        attempt.segment + 1,
-                        if attempt.understood {
-                            "entendi"
-                        } else {
-                            "continuei sem entender"
-                        },
-                        attempt.help_reached,
-                        attempt.replays
-                    ));
                     attempts.update(|a| a.push(attempt));
                     if let Some(segs) = segments.get_untracked() {
                         let record = AttemptRecord {
@@ -219,7 +230,7 @@ pub fn StudyPlayer(video: Arc<OpenedVideo>, on_back: Callback<()>) -> impl IntoV
                 to_ms: segs.replay_start(i),
             });
             push(format!(
-                "retomando do trecho {} ({})",
+                "Retomando do trecho {} ({})",
                 i + 1,
                 clock(segs.start(i))
             ));
@@ -265,7 +276,7 @@ pub fn StudyPlayer(video: Arc<OpenedVideo>, on_back: Callback<()>) -> impl IntoV
         });
         match range {
             Some(range) => dispatch(Event::ReplayLastCue { now_ms: now, range }),
-            None => push("nenhuma fala antes deste ponto (carregue a legenda EN)".into()),
+            None => push("Nenhuma fala antes deste ponto.".into()),
         }
     };
     let seek_by = move |delta: i64| {
@@ -275,7 +286,31 @@ pub fn StudyPlayer(video: Arc<OpenedVideo>, on_back: Callback<()>) -> impl IntoV
         });
     };
 
+    // Qualquer atividade mostra os controles de novo; enquanto toca sem atividade, somem.
+    let wake = move || {
+        last_activity.set_value(js_sys::Date::now());
+        if idle.get_untracked() {
+            idle.set(false);
+        }
+    };
+    set_interval(
+        move || {
+            let playing = video_ref.get_untracked().is_some_and(|v| !v.paused());
+            let quiet = js_sys::Date::now() - last_activity.get_value() > IDLE_AFTER_MS;
+            let should_hide = playing && quiet && !settings_open.get_untracked();
+            if idle.get_untracked() != should_hide {
+                idle.set(should_hide);
+            }
+        },
+        Duration::from_millis(250),
+    );
+
     let keys = window_event_listener(ev::keydown, move |e| {
+        wake();
+        if e.key() == "Escape" {
+            settings_open.set(false);
+            return;
+        }
         let event = match e.key().as_str() {
             " " => Event::TogglePause,
             "Enter" => Event::Understood,
@@ -324,53 +359,43 @@ pub fn StudyPlayer(video: Arc<OpenedVideo>, on_back: Callback<()>) -> impl IntoV
         let current = generation.get_value() + 1;
         generation.set_value(current);
         voices.set(VoiceSimilarity::default());
-        voice_status.set("analisando vozes… (na primeira vez leva ~20 s por 10 min de vídeo)".into());
+        voice_busy.set(true);
+        voice_status.set("Analisando as vozes… na primeira vez leva ~20 s por 10 min de vídeo.".into());
         let offset = en.offset_ms.get_untracked();
         spawn_local(async move {
             let result = api::analyze_voices(&path, index.cues(), offset).await;
             if generation.get_value() != current {
                 return;
             }
+            voice_busy.set(false);
             match result {
                 Ok(found) => {
-                    voice_status.set(format!("vozes: {} falas comparadas", found.0.len()));
+                    voice_status.set(format!("Trocas de voz analisadas em {} falas.", found.0.len()));
                     voices.set(found);
                 }
                 Err(e) => {
-                    voice_status.set("vozes: indisponível (pausas só pela legenda)".into());
-                    push(format!("análise de vozes falhou: {e}"));
+                    voice_status.set(format!("Análise indisponível ({e}). Pausas só pela legenda."));
+                    push("Não consegui analisar as vozes; pausas só pela legenda.".into());
                 }
             }
         });
     });
 
+    // Resumo curto para o topo: "Trecho 3 de 29 · sem legenda".
     let status = move || {
         let segs = segments.get()?;
         let current = state.get();
-        let study = current.study().copied();
+        let study = current.study().copied()?;
         let what = match &current {
-            State::Playing(s) if s.help == HelpLevel::None => "tocando",
-            State::Playing(_) => "repetindo o trecho",
-            State::Awaiting(_) => "aguardando sua avaliação",
-            State::CueReplay { .. } => "repetindo a última fala",
+            State::Awaiting(_) => "sua vez",
+            State::CueReplay { .. } => "repetindo a fala",
             State::Paused(_) => "pausado",
-            State::Finished => "fim do episódio",
+            _ => help_label(study.help),
         };
-        Some(match study {
-            Some(s) => format!(
-                "Trecho {}/{} · {}–{} · ajuda: {:?} · repetições: {} · {what}",
-                s.segment + 1,
-                segs.len(),
-                clock(segs.start(s.segment)),
-                clock(segs.end(s.segment)),
-                s.help,
-                s.replays
-            ),
-            None => what.to_owned(),
-        })
+        Some(format!("Trecho {} de {} · {what}", study.segment + 1, segs.len()))
     };
 
-    let panel = move || match state.get() {
+    let assess_card = move || match state.get() {
         State::Awaiting(s) => {
             // A sugestão (tecla N) segue a ordem sem legenda → EN → PT; as outras ficam à mão.
             let suggested = s.help.raised();
@@ -379,25 +404,35 @@ pub fn StudyPlayer(video: Arc<OpenedVideo>, on_back: Callback<()>) -> impl IntoV
                 view! {
                     <button class:suggested=is_suggested on:click=move |_| dispatch(Event::RepeatWith(help))>
                         {help_label(help)}
-                        {is_suggested.then_some(" (N)")}
+                        {is_suggested.then(|| view! { <kbd>"N"</kbd> })}
                     </button>
                 }
             };
             Some(
                 view! {
-                    <div class="panel">
-                        <strong>"Entendeu este trecho?"</strong>
-                        <button class="primary" on:click=move |_| dispatch(Event::Understood)>"Entendi (Enter)"</button>
-                        <span class="group">
-                            "Não entendi, repetir: "
+                    <div class="assess" on:click=|e| e.stop_propagation()>
+                        <h2>"Entendeu este trecho?"</h2>
+                        <div class="row">
+                            <button class="primary" on:click=move |_| dispatch(Event::Understood)>
+                                "Entendi" <kbd>"Enter"</kbd>
+                            </button>
+                            <Show when=move || s.max_help == HelpLevel::Pt>
+                                <button on:click=move |_| dispatch(Event::Continue)>
+                                    "Seguir sem entender" <kbd>"C"</kbd>
+                                </button>
+                            </Show>
+                        </div>
+                        <span class="label">"Não entendi? Repetir o trecho com:"</span>
+                        <div class="row">
                             {repeat_button(HelpLevel::None)}
                             {repeat_button(HelpLevel::En)}
                             {repeat_button(HelpLevel::Pt)}
-                        </span>
-                        <button on:click=move |_| replay_last_cue()>"Última fala (F)"</button>
-                        <Show when=move || s.max_help == HelpLevel::Pt>
-                            <button on:click=move |_| dispatch(Event::Continue)>"Continuar sem entender (C)"</button>
-                        </Show>
+                        </div>
+                        <div class="row">
+                            <button class="ghost" on:click=move |_| replay_last_cue()>
+                                "❝ Ouvir só a última fala" <kbd>"F"</kbd>
+                            </button>
+                        </div>
                     </div>
                 }
                 .into_any(),
@@ -407,9 +442,14 @@ pub fn StudyPlayer(video: Arc<OpenedVideo>, on_back: Callback<()>) -> impl IntoV
             let (understood, total) = attempts.with(|a| (a.iter().filter(|a| a.understood).count(), a.len()));
             Some(
                 view! {
-                    <div class="panel">
-                        <strong>"Fim do episódio"</strong>
-                        {format!("{understood} de {total} trechos marcados como entendidos.")}
+                    <div class="assess" on:click=|e| e.stop_propagation()>
+                        <h2>"Fim do episódio 🎉"</h2>
+                        <p class="muted">
+                            {format!("Nesta sessão: {understood} de {total} trechos marcados como entendidos.")}
+                        </p>
+                        <div class="row">
+                            <button class="primary" on:click=move |_| on_back.run(())>"Voltar à biblioteca"</button>
+                        </div>
                     </div>
                 }
                 .into_any(),
@@ -419,6 +459,7 @@ pub fn StudyPlayer(video: Arc<OpenedVideo>, on_back: Callback<()>) -> impl IntoV
     };
 
     let timeline_click = move |e: ev::MouseEvent| {
+        e.stop_propagation();
         let (Some(duration), Some(target)) = (duration_ms.get_untracked(), e.current_target()) else {
             return;
         };
@@ -434,12 +475,21 @@ pub fn StudyPlayer(video: Arc<OpenedVideo>, on_back: Callback<()>) -> impl IntoV
         let duration = duration_ms.get().unwrap_or(1).max(1);
         format!("{:.3}%", ms as f64 * 100.0 / duration as f64)
     };
-
-    // "Mais ajuda" mostra para qual legenda vai trocar (sem legenda → EN → PT → sem legenda).
-    let next_help = move || {
-        let current = state.with(|s| s.study().map_or(HelpLevel::None, |s| s.help));
-        format!("Mais ajuda → {} (L)", help_label(current.cycled()))
+    // Trecho atual destacado na linha do tempo.
+    let current_range = move || {
+        let segs = segments.get()?;
+        let i = state.with(|s| s.study().map(|s| s.segment))?;
+        Some((percent(segs.start(i)), percent(segs.end(i) - segs.start(i))))
     };
+
+    // Botão de legenda: mostra a atual e troca em ciclo (sem legenda → EN → PT → sem legenda).
+    let current_help = move || state.with(|s| s.study().map_or(HelpLevel::None, |s| s.help));
+    let help_short = move || match current_help() {
+        HelpLevel::None => "CC",
+        HelpLevel::En => "CC · EN",
+        HelpLevel::Pt => "CC · PT",
+    };
+    let is_playing = move || matches!(state.get(), State::Playing(_) | State::CueReplay { .. });
 
     let back = move |_| {
         save_progress();
@@ -447,46 +497,20 @@ pub fn StudyPlayer(video: Arc<OpenedVideo>, on_back: Callback<()>) -> impl IntoV
     };
     let title = video.title.clone();
     let src = video.media_url.clone();
+    let stop = |e: ev::MouseEvent| e.stop_propagation();
 
     view! {
-        <div class="toolbar">
-            <button on:click=back>"← Biblioteca"</button>
-            <strong class="title">{title}</strong>
-            <span class="spacer"></span>
-            "Pausas: "
-            <button class:active=move || strategy.get() == Strategy::Scored on:click=move |_| strategy.set(Strategy::Scored)>
-                "Scored"
-            </button>
-            <button class:active=move || strategy.get() == Strategy::GapOnly on:click=move |_| strategy.set(Strategy::GapOnly)>
-                "Só lacuna"
-            </button>
-            <span class="spacer-small"></span>
-            "Perguntas: "
-            {[(PauseFrequency::Fewer, "Menos"), (PauseFrequency::Normal, "Normal"), (PauseFrequency::More, "Mais")]
-                .into_iter()
-                .map(|(value, text)| {
-                    view! {
-                        <button class:active=move || frequency.get() == value on:click=move |_| frequency.set(value)>
-                            {text}
-                        </button>
-                    }
-                })
-                .collect_view()}
-            <span class="spacer-small"></span>
-            <button class:active=move || use_voices.get() on:click=move |_| use_voices.update(|v| *v = !*v)>
-                "Usar vozes"
-            </button>
-        </div>
-        <div class="status">{move || voice_status.get()}</div>
-        <div class="stage">
+        <div class="player" class:idle=move || idle.get() on:mousemove=move |_| wake()>
             <video
                 node_ref=video_ref
                 src=src
-                on:click=move |_| dispatch(Event::TogglePause)
+                on:click=move |_| {
+                    settings_open.set(false);
+                    dispatch(Event::TogglePause);
+                }
                 on:loadedmetadata=move |_| {
                     if let Some(v) = video_ref.get() {
                         duration_ms.set(Some((v.duration() * 1000.0) as u64));
-                        push(format!("metadados: duração {:.1}s, {}x{}", v.duration(), v.video_width(), v.video_height()));
                     }
                 }
                 on:ended=move |_| {
@@ -501,39 +525,130 @@ pub fn StudyPlayer(video: Arc<OpenedVideo>, on_back: Callback<()>) -> impl IntoV
                         .and_then(|v| v.error())
                         .map(|e| format!("código {} — {}", e.code(), e.message()))
                         .unwrap_or_else(|| "sem detalhes".into());
-                    push(format!("ERRO de mídia: {detail}"));
+                    push(format!("Erro ao tocar o vídeo: {detail}"));
                 }
             ></video>
+
             <div class="subtitle">
                 {move || lines.get().into_iter().map(|line| view! { <p>{line}</p> }).collect_view()}
             </div>
+
+            <div class="overlay-top" on:click=stop>
+                <button class="icon-btn" on:click=back title="Voltar à biblioteca">"←"</button>
+                <span class="title">{title}</span>
+                {move || status().map(|s| view! { <span class="chip">{s}</span> })}
+                <Show when=move || voice_busy.get()>
+                    <span class="chip busy" title=move || voice_status.get()>"analisando vozes"</span>
+                </Show>
+                <span class="spacer"></span>
+                <button
+                    class="icon-btn"
+                    class:on=move || settings_open.get()
+                    title="Ajustes"
+                    on:click=move |_| settings_open.update(|o| *o = !*o)
+                >
+                    "⚙"
+                </button>
+            </div>
+
+            <Show when=move || settings_open.get()>
+                <div class="settings" on:click=stop>
+                    <section>
+                        <h2>"Perguntas"</h2>
+                        <div class="segmented">
+                            {[(PauseFrequency::Fewer, "Menos"), (PauseFrequency::Normal, "Normal"), (PauseFrequency::More, "Mais")]
+                                .into_iter()
+                                .map(|(value, text)| {
+                                    view! {
+                                        <button class:active=move || frequency.get() == value on:click=move |_| frequency.set(value)>
+                                            {text}
+                                        </button>
+                                    }
+                                })
+                                .collect_view()}
+                        </div>
+                        <span class="hint">"Com que frequência o vídeo para e pergunta se você entendeu."</span>
+                    </section>
+                    <section>
+                        <h2>"Avançado"</h2>
+                        <label class="switch">
+                            "Usar troca de voz nas pausas"
+                            <input
+                                type="checkbox"
+                                prop:checked=move || use_voices.get()
+                                on:change=move |_| use_voices.update(|v| *v = !*v)
+                            />
+                        </label>
+                        <span class="hint">{move || voice_status.get()}</span>
+                        <div class="segmented">
+                            <button class:active=move || strategy.get() == Strategy::Scored on:click=move |_| strategy.set(Strategy::Scored)>
+                                "Pausa inteligente"
+                            </button>
+                            <button class:active=move || strategy.get() == Strategy::GapOnly on:click=move |_| strategy.set(Strategy::GapOnly)>
+                                "Só pelas lacunas"
+                            </button>
+                        </div>
+                    </section>
+                </div>
+            </Show>
+
+            {assess_card}
+
+            {move || toast.get().map(|t| view! { <div class="toast">{t}</div> })}
+
+            <div class="overlay-bottom" on:click=stop>
+                <div class="timeline" on:click=timeline_click title="Clique para navegar">
+                    <div class="track">
+                        {move || {
+                            current_range()
+                                .map(|(left, width)| view! { <div class="current" style:left=left style:width=width></div> })
+                        }}
+                        <div class="played" style:width=move || percent(now_ms.get())></div>
+                        {move || {
+                            segments
+                                .get()
+                                .map(|segs| {
+                                    segs.pauses()
+                                        .iter()
+                                        .map(|&p| view! { <div class="marker" style:left=percent(p)></div> })
+                                        .collect_view()
+                                })
+                        }}
+                    </div>
+                </div>
+                <div class="controls">
+                    <button
+                        class="icon-btn play"
+                        title="Tocar / pausar (Espaço)"
+                        on:click=move |_| dispatch(Event::TogglePause)
+                    >
+                        {move || if is_playing() { "❚❚" } else { "▶" }}
+                    </button>
+                    <button class="icon-btn" title="Voltar 5 s (←)" on:click=move |_| seek_by(-(ARROW_STEP_MS as i64))>
+                        "↺ 5"
+                    </button>
+                    <button class="icon-btn" title="Avançar 5 s (→)" on:click=move |_| seek_by(ARROW_STEP_MS as i64)>
+                        "5 ↻"
+                    </button>
+                    <button class="icon-btn" title="Repetir o trecho (R)" on:click=move |_| dispatch(Event::RepeatSegment)>
+                        "⟲ Trecho"
+                    </button>
+                    <button class="icon-btn" title="Ouvir só a última fala (F)" on:click=move |_| replay_last_cue()>
+                        "❝ Fala"
+                    </button>
+                    <button
+                        class="icon-btn"
+                        class:on=move || current_help() != HelpLevel::None
+                        title="Trocar legenda: sem → EN → PT (L)"
+                        on:click=move |_| dispatch(Event::CycleHelp)
+                    >
+                        {help_short}
+                    </button>
+                    <span class="clock">
+                        {move || clock(now_ms.get())} " / " {move || duration_ms.get().map(clock).unwrap_or_default()}
+                    </span>
+                </div>
+            </div>
         </div>
-        <div class="timeline" on:click=timeline_click title="Clique para navegar">
-            <div class="progress" style:width=move || percent(now_ms.get())></div>
-            {move || {
-                segments
-                    .get()
-                    .map(|segs| {
-                        segs.pauses()
-                            .iter()
-                            .map(|&p| view! { <div class="marker" style:left=percent(p)></div> })
-                            .collect_view()
-                    })
-            }}
-        </div>
-        {panel}
-        <div class="toolbar">
-            <button on:click=move |_| dispatch(Event::TogglePause)>"⏯ (Espaço)"</button>
-            <button on:click=move |_| seek_by(-(ARROW_STEP_MS as i64))>"−5 s (←)"</button>
-            <button on:click=move |_| seek_by(ARROW_STEP_MS as i64)>"+5 s (→)"</button>
-            <button on:click=move |_| dispatch(Event::RepeatSegment)>"Repetir trecho (R)"</button>
-            <button on:click=move |_| replay_last_cue()>"Última fala (F)"</button>
-            <button on:click=move |_| dispatch(Event::CycleHelp)>{next_help}</button>
-            <span class="clock">{move || clock(now_ms.get())}</span>
-        </div>
-        <div class="status">{status}</div>
-        <ul class="log">
-            {move || log.get().into_iter().rev().map(|l| view! { <li>{l}</li> }).collect_view()}
-        </ul>
     }
 }

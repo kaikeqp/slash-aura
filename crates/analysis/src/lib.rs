@@ -82,6 +82,27 @@ impl VoiceModels {
     }
 }
 
+/// Miniatura JPEG (480 px de largura) de um quadro do vídeo. Tenta um quadro aos 60 s, que
+/// costuma já mostrar a cena; em vídeos curtos cai para o primeiro segundo.
+pub fn extract_thumbnail(video: &Path, output: &Path) -> Result<(), AnalysisError> {
+    for at in ["60", "1"] {
+        let status = Command::new("ffmpeg")
+            .args(["-v", "error", "-nostdin", "-y", "-ss", at, "-i"])
+            .arg(video)
+            .args(["-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "4"])
+            .arg(output)
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| AnalysisError::Ffmpeg(format!("ffmpeg não encontrado ou não executou ({e})")))?;
+        if status.success() && output.metadata().is_ok_and(|m| m.len() > 0) {
+            return Ok(());
+        }
+    }
+    Err(AnalysisError::Ffmpeg(
+        "não consegui extrair um quadro do vídeo".into(),
+    ))
+}
+
 /// Áudio do vídeo em mono 16 kHz (f32), decodificado pelo ffmpeg do sistema.
 pub fn load_audio(video: &Path) -> Result<Vec<f32>, AnalysisError> {
     let mut child = Command::new("ffmpeg")

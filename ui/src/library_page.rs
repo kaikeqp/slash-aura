@@ -1,4 +1,4 @@
-//! Biblioteca: episódios importados com progresso, abrir, remover e reapontar arquivo movido.
+//! Biblioteca: episódios importados com miniatura e progresso; abrir, remover e reapontar.
 
 use std::sync::Arc;
 
@@ -38,6 +38,8 @@ pub fn LibraryPage(screen: RwSignal<Screen>) -> impl IntoView {
         })
     };
     reload();
+    // Miniaturas de vídeos antigos são geradas em segundo plano: recarrega uma vez para mostrá-las.
+    set_timeout(reload, std::time::Duration::from_secs(3));
 
     let remove = move |id: String| {
         spawn_local(async move {
@@ -72,104 +74,152 @@ pub fn LibraryPage(screen: RwSignal<Screen>) -> impl IntoView {
     };
 
     let card = move |video: VideoSummary| {
-        let progress = video
+        let watched = video
             .duration_ms
             .map_or(0.0, |d| video.position_ms as f64 * 100.0 / d.max(1) as f64);
-        let duration = video
-            .duration_ms
-            .map(|d| format!(" · {}", minutes(d)))
-            .unwrap_or_default();
-        let (open_id, relink_id, delete_id, confirm_id) = (
+        let mut meta = Vec::new();
+        if let Some(d) = video.duration_ms {
+            meta.push(minutes(d));
+        }
+        if video.attempts > 0 {
+            meta.push(format!(
+                "{} de {} trechos entendidos",
+                video.understood, video.attempts
+            ));
+        } else {
+            meta.push("ainda não estudado".into());
+        }
+        let found = video.file_found;
+        let (open_id, thumb_id, relink_id, delete_id, confirm_id) = (
+            video.id.clone(),
             video.id.clone(),
             video.id.clone(),
             video.id.clone(),
             video.id.clone(),
         );
-        let is_confirming = move || confirm_delete.get().as_deref() == Some(confirm_id.as_str());
-        let main_action = if video.file_found {
-            let label = if video.position_ms > 0 {
-                "Continuar"
-            } else {
-                "Estudar"
-            };
-            view! {
-                <button class="primary" on:click=move |_| open_video(open_id.clone(), screen, message)>{label}</button>
+        let open_thumb = move |_| {
+            if found {
+                open_video(thumb_id.clone(), screen, message);
             }
-            .into_any()
+        };
+        let is_confirming = move || confirm_delete.get().as_deref() == Some(confirm_id.as_str());
+        let label = if video.position_ms > 0 {
+            "Continuar"
         } else {
-            view! { <button on:click=move |_| relink(relink_id.clone(), None, false)>"Reapontar arquivo…"</button> }
-                .into_any()
+            "Estudar"
+        };
+        let main_action = move || {
+            if found {
+                let id = open_id.clone();
+                view! { <button class="primary" on:click=move |_| open_video(id.clone(), screen, message)>{label}</button> }
+                    .into_any()
+            } else {
+                let id = relink_id.clone();
+                view! { <button on:click=move |_| relink(id.clone(), None, false)>"Reapontar arquivo…"</button> }
+                    .into_any()
+            }
         };
         view! {
             <div class="card">
-                <div class="card-head">
-                    <strong>{video.title.clone()}</strong>
-                    {(!video.file_found).then(|| view! { <span class="badge">"arquivo não encontrado"</span> })}
+                <div class="thumb" class:missing=!found on:click=open_thumb title=video.path.clone()>
+                    {match video.thumbnail_url.clone() {
+                        Some(url) => view! { <img src=url alt="" /> }.into_any(),
+                        None => view! { <span>"🎬"</span> }.into_any(),
+                    }}
+                    {found.then(|| view! { <div class="play-hint">"▶"</div> })}
+                    <div class="progress">
+                        <div style:width=format!("{watched:.1}%")></div>
+                    </div>
                 </div>
-                <div class="bar">
-                    <div class="fill" style:width=format!("{progress:.1}%")></div>
-                </div>
-                <div class="meta">
-                    {format!("{} de {} trechos entendidos{duration}", video.understood, video.attempts)}
-                </div>
-                <div class="path">{video.path.clone()}</div>
-                <div class="actions">
-                    {main_action}
-                    <Show
-                        when=is_confirming
-                        fallback=move || {
-                            let id = delete_id.clone();
-                            view! { <button on:click=move |_| confirm_delete.set(Some(id.clone()))>"Remover"</button> }
-                        }
-                    >
-                        {
-                            let id = video.id.clone();
-                            view! {
-                                "Remover da biblioteca? O arquivo de vídeo não é apagado. "
-                                <button class="danger" on:click=move |_| remove(id.clone())>"Remover"</button>
-                                <button on:click=move |_| confirm_delete.set(None)>"Cancelar"</button>
+                <div class="card-body">
+                    <div class="card-title">{video.title.clone()}</div>
+                    <div class="card-meta">{meta.join(" · ")}</div>
+                    {(!found).then(|| view! { <span class="badge">"arquivo não encontrado"</span> })}
+                    <div class="card-actions">
+                        <Show
+                            when=is_confirming
+                            fallback=move || {
+                                let id = delete_id.clone();
+                                view! {
+                                    {main_action()}
+                                    <span class="spacer"></span>
+                                    <button class="link" on:click=move |_| confirm_delete.set(Some(id.clone()))>
+                                        "Remover"
+                                    </button>
+                                }
                             }
-                        }
-                    </Show>
+                        >
+                            {
+                                let id = video.id.clone();
+                                view! {
+                                    <span class="muted">"Remover? O vídeo não é apagado."</span>
+                                    <button class="danger" on:click=move |_| remove(id.clone())>"Remover"</button>
+                                    <button class="link" on:click=move |_| confirm_delete.set(None)>"Cancelar"</button>
+                                }
+                            }
+                        </Show>
+                    </div>
                 </div>
             </div>
         }
     };
 
     view! {
-        <div class="toolbar">
-            <h1>"Biblioteca"</h1>
-            <span class="spacer"></span>
-            <button class="primary" on:click=move |_| screen.set(Screen::Import)>"Importar episódio"</button>
-        </div>
-        {move || message.get().map(|m| view! { <div class="notice" on:click=move |_| message.set(None)>{m}</div> })}
-        {move || {
-            relink_conflict
-                .get()
-                .map(|(id, path)| {
-                    let (id_force, path_force) = (id.clone(), path.clone());
+        <div class="page">
+            <div class="page-header">
+                <div class="brand">
+                    <span class="logo"></span>
+                    <h1>"Slash Aura"</h1>
+                    <span class="muted">"Biblioteca"</span>
+                </div>
+                <span class="spacer"></span>
+                <button class="primary" on:click=move |_| screen.set(Screen::Import)>"+ Importar episódio"</button>
+            </div>
+            {move || {
+                message
+                    .get()
+                    .map(|m| {
+                        view! {
+                            <div class="notice">
+                                {m} <span class="spacer"></span>
+                                <button class="link" on:click=move |_| message.set(None)>"✕"</button>
+                            </div>
+                        }
+                    })
+            }}
+            {move || {
+                relink_conflict
+                    .get()
+                    .map(|(id, path)| {
+                        view! {
+                            <div class="notice">
+                                "O arquivo escolhido não parece o mesmo vídeo (tamanho ou conteúdo diferentes)."
+                                <span class="spacer"></span>
+                                <button on:click=move |_| relink(id.clone(), Some(path.clone()), true)>
+                                    "Usar mesmo assim"
+                                </button>
+                                <button class="link" on:click=move |_| relink_conflict.set(None)>"Cancelar"</button>
+                            </div>
+                        }
+                    })
+            }}
+            {move || match videos.get() {
+                None => view! { <p class="muted">"Carregando…"</p> }.into_any(),
+                Some(list) if list.is_empty() => {
                     view! {
-                        <div class="notice">
-                            "O arquivo escolhido não parece o mesmo vídeo (tamanho ou conteúdo diferentes). "
-                            <button on:click=move |_| relink(id_force.clone(), Some(path_force.clone()), true)>
-                                "Usar mesmo assim"
+                        <div class="empty">
+                            <span class="big">"🎬"</span>
+                            <h2>"Nenhum episódio ainda"</h2>
+                            <span>"Importe um vídeo com a legenda em inglês (e, se tiver, a em português)."</span>
+                            <button class="primary" on:click=move |_| screen.set(Screen::Import)>
+                                "+ Importar episódio"
                             </button>
-                            <button on:click=move |_| relink_conflict.set(None)>"Cancelar"</button>
                         </div>
                     }
-                })
-        }}
-        {move || match videos.get() {
-            None => view! { <p>"Carregando…"</p> }.into_any(),
-            Some(list) if list.is_empty() => {
-                view! {
-                    <p class="empty">
-                        "Nenhum episódio ainda. Importe um vídeo com a legenda em inglês (e, se tiver, a em português)."
-                    </p>
+                        .into_any()
                 }
-                    .into_any()
-            }
-            Some(list) => view! { <div class="cards">{list.into_iter().map(card).collect_view()}</div> }.into_any(),
-        }}
+                Some(list) => view! { <div class="cards">{list.into_iter().map(card).collect_view()}</div> }.into_any(),
+            }}
+        </div>
     }
 }

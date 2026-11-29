@@ -1,6 +1,10 @@
 //! Comandos da biblioteca: importar, listar, abrir, salvar progresso e respostas, remover, reapontar.
 
-use std::{path::Path, sync::Mutex};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 use aura_core::{
     library::{AttemptRecord, OpenedVideo, StudySettings, VideoSummary},
@@ -8,7 +12,7 @@ use aura_core::{
 };
 use media_server::MediaServer;
 use store::{NewVideo, Store, StoredTrack, TrackInput, fingerprint};
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
 
 pub type Library = Mutex<Store>;
 
@@ -28,8 +32,34 @@ fn read_subtitles(path: &str, lang: &str) -> Result<(String, Vec<u8>), String> {
     Ok((name, bytes))
 }
 
+/// Miniaturas ficam em `<dados do app>/thumbnails/<id>.jpg`.
+fn thumbnail_path(app: &AppHandle, id: &str) -> Option<PathBuf> {
+    let dir = app.path().app_data_dir().ok()?.join("thumbnails");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir.join(format!("{id}.jpg")))
+}
+
+/// Gera a miniatura em segundo plano (uma tentativa por vídeo por sessão); aparece no próximo
+/// carregamento da biblioteca.
+fn spawn_thumbnail(app: &AppHandle, id: &str, video_path: &str) {
+    static REQUESTED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    let Ok(mut requested) = REQUESTED.lock() else {
+        return;
+    };
+    if !requested.get_or_insert_with(HashSet::new).insert(id.to_owned()) {
+        return;
+    }
+    let (Some(output), video) = (thumbnail_path(app, id), PathBuf::from(video_path)) else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let _ = analysis::extract_thumbnail(&video, &output);
+    });
+}
+
 #[tauri::command]
 pub fn import_video(
+    app: AppHandle,
     library: State<'_, Library>,
     video_path: String,
     en_path: String,
@@ -45,7 +75,7 @@ pub fn import_video(
             .file_stem()
             .map_or_else(|| video_path.clone(), |s| s.to_string_lossy().into_owned())
     });
-    lock(&library)?
+    let id = lock(&library)?
         .insert_video(&NewVideo {
             title: title.trim(),
             path: &video_path,
@@ -59,12 +89,29 @@ pub fn import_video(
                 bytes,
             }),
         })
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    // A miniatura é um enfeite: falhar aqui não impede a importação.
+    if let Some(output) = thumbnail_path(&app, &id) {
+        let _ = analysis::extract_thumbnail(Path::new(&video_path), &output);
+    }
+    Ok(id)
 }
 
 #[tauri::command]
-pub fn list_videos(library: State<'_, Library>) -> Result<Vec<VideoSummary>, String> {
-    lock(&library)?.list_videos().map_err(|e| e.to_string())
+pub fn list_videos(
+    app: AppHandle,
+    library: State<'_, Library>,
+    server: State<'_, MediaServer>,
+) -> Result<Vec<VideoSummary>, String> {
+    let mut videos = lock(&library)?.list_videos().map_err(|e| e.to_string())?;
+    for video in &mut videos {
+        match thumbnail_path(&app, &video.id) {
+            Some(thumb) if thumb.is_file() => video.thumbnail_url = Some(server.register(&thumb)),
+            _ if video.file_found => spawn_thumbnail(&app, &video.id, &video.path),
+            _ => {}
+        }
+    }
+    Ok(videos)
 }
 
 fn parse_track(track: &StoredTrack) -> Result<LoadedSubtitles, String> {
@@ -120,8 +167,12 @@ pub fn record_attempt(library: State<'_, Library>, id: String, attempt: AttemptR
 }
 
 #[tauri::command]
-pub fn delete_video(library: State<'_, Library>, id: String) -> Result<(), String> {
-    lock(&library)?.delete_video(&id).map_err(|e| e.to_string())
+pub fn delete_video(app: AppHandle, library: State<'_, Library>, id: String) -> Result<(), String> {
+    lock(&library)?.delete_video(&id).map_err(|e| e.to_string())?;
+    if let Some(thumb) = thumbnail_path(&app, &id) {
+        let _ = std::fs::remove_file(thumb);
+    }
+    Ok(())
 }
 
 /// Aponta o vídeo para um novo caminho. Se o arquivo não parece o mesmo (impressão diferente),
