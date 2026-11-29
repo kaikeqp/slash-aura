@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use aura_core::library::{MediaKind, VideoSummary};
+use aura_core::library::{MediaKind, VideoSummary, episode_code, series_continue};
 use leptos::{prelude::*, task::spawn_local};
 
 use crate::{Screen, api};
@@ -16,6 +16,18 @@ pub fn open_video(id: String, screen: RwSignal<Screen>, message: RwSignal<Option
             Err(e) => message.set(Some(e)),
         }
     });
+}
+
+/// Episódio a retomar numa série e o texto do botão ("Continuar T1E02" / "Começar T1E01").
+fn continue_action(episodes: &[VideoSummary]) -> Option<(String, String)> {
+    let target = series_continue(episodes)?;
+    let info = target.episode.as_ref()?;
+    let started = episodes.iter().any(|e| e.last_opened_at.is_some());
+    let verb = if started { "Continuar" } else { "Começar" };
+    Some((
+        target.id.clone(),
+        format!("▶ {verb} {}", episode_code(info.season, info.episode)),
+    ))
 }
 
 fn minutes(ms: u64) -> String {
@@ -140,7 +152,17 @@ pub fn LibraryPage(screen: RwSignal<Screen>) -> impl IntoView {
     };
 
     // Cartão de um vídeo (filme, vídeo ou episódio).
-    let video_card = move |video: VideoSummary, label: String| {
+    let toggle_seen = move |id: String, completed: bool| {
+        spawn_local(async move {
+            if let Err(e) = api::set_completed(&id, completed).await {
+                message.set(Some(e));
+            }
+            reload();
+        })
+    };
+
+    // `highlight`: é o episódio que "continuar" abriria.
+    let video_card = move |video: VideoSummary, label: String, highlight: bool| {
         let watched = video
             .duration_ms
             .map_or(0.0, |d| video.position_ms as f64 * 100.0 / d.max(1) as f64);
@@ -154,6 +176,7 @@ pub fn LibraryPage(screen: RwSignal<Screen>) -> impl IntoView {
             "ainda não estudado".into()
         });
         let found = video.file_found;
+        let video_completed = video.completed;
         let (open_id, thumb_id, relink_id, delete_id, confirm_id) = (
             video.id.clone(),
             video.id.clone(),
@@ -197,15 +220,24 @@ pub fn LibraryPage(screen: RwSignal<Screen>) -> impl IntoView {
                 <div class="card-body">
                     <div class="card-title">{label}</div>
                     <div class="card-meta">{meta.join(" · ")}</div>
+                    <div class="tags">
+                        {highlight.then(|| view! { <span class="tag next">"▶ continuar aqui"</span> })}
+                        {video.completed.then(|| view! { <span class="tag done">"✓ visto"</span> })}
+                    </div>
                     {(!found).then(|| view! { <span class="badge">"arquivo não encontrado"</span> })}
                     <div class="card-actions">
                         <Show
                             when=is_confirming
                             fallback=move || {
                                 let id = delete_id.clone();
+                                let seen_id = id.clone();
+                                let completed = video_completed;
                                 view! {
                                     {main_action()}
                                     <span class="spacer"></span>
+                                    <button class="link" on:click=move |_| toggle_seen(seen_id.clone(), !completed)>
+                                        {if completed { "Desmarcar visto" } else { "Marcar visto" }}
+                                    </button>
                                     <button class="link" on:click=move |_| confirm_delete.set(Some(id.clone()))>
                                         "Remover"
                                     </button>
@@ -257,21 +289,37 @@ pub fn LibraryPage(screen: RwSignal<Screen>) -> impl IntoView {
             .last_opened_at
             .and(latest.episode.as_ref())
             .map(|i| format!("Último visto: T{}E{:02}", i.season, i.episode));
-        let id = group.id.clone();
+        // Clicar na miniatura retoma a série; sem nada para retomar, abre a lista de episódios.
+        let resume = continue_action(&group.episodes);
+        if resume.is_none() {
+            meta.push("série concluída ✓".into());
+        }
+        let (thumb_resume, thumb_series) = (resume.clone(), group.id.clone());
+        let open_thumb = move |_| match &thumb_resume {
+            Some((id, _)) => open_video(id.clone(), screen, message),
+            None => open_series.set(Some(thumb_series.clone())),
+        };
         view! {
             <div class="card">
-                <div class="thumb" on:click=move |_| open_series.set(Some(id.clone()))>
+                <div class="thumb" on:click=open_thumb>
                     {thumb(latest.thumbnail_url.clone())}
-                    <div class="play-hint">"☰"</div>
+                    <div class="play-hint">{if resume.is_some() { "▶" } else { "☰" }}</div>
                 </div>
                 <div class="card-body">
                     <div class="card-title">{group.title.clone()}</div>
                     <div class="card-meta">{meta.join(" · ")}</div>
                     {last_seen.map(|s| view! { <div class="card-meta">{s}</div> })}
                     <div class="card-actions">
+                        {resume.map(|(id, label)| {
+                            view! {
+                                <button class="primary" on:click=move |_| open_video(id.clone(), screen, message)>
+                                    {label}
+                                </button>
+                            }
+                        })}
                         {
                             let id = group.id.clone();
-                            view! { <button on:click=move |_| open_series.set(Some(id.clone()))>"Ver episódios"</button> }
+                            view! { <button on:click=move |_| open_series.set(Some(id.clone()))>"Episódios"</button> }
                         }
                     </div>
                 </div>
@@ -281,6 +329,8 @@ pub fn LibraryPage(screen: RwSignal<Screen>) -> impl IntoView {
 
     // Uma série aberta: temporadas em ordem, episódios em ordem.
     let series_detail = move |group: SeriesGroup| {
+        let resume = continue_action(&group.episodes);
+        let resume_id = resume.as_ref().map(|(id, _)| id.clone());
         let mut episodes = group.episodes.clone();
         episodes.sort_by_key(|e| e.episode.as_ref().map(|i| (i.season, i.episode)));
         let mut seasons: Vec<u32> = episodes
@@ -292,6 +342,12 @@ pub fn LibraryPage(screen: RwSignal<Screen>) -> impl IntoView {
             <div class="series-header">
                 <button class="ghost" on:click=move |_| open_series.set(None)>"← Séries"</button>
                 <h2 class="series-title">{group.title.clone()}</h2>
+                <span class="spacer"></span>
+                {resume.map(|(id, label)| {
+                    view! {
+                        <button class="primary" on:click=move |_| open_video(id.clone(), screen, message)>{label}</button>
+                    }
+                })}
             </div>
             {seasons
                 .into_iter()
@@ -299,7 +355,7 @@ pub fn LibraryPage(screen: RwSignal<Screen>) -> impl IntoView {
                     let cards = episodes
                         .iter()
                         .filter(|e| e.episode.as_ref().is_some_and(|i| i.season == season))
-                        .map(|e| video_card(e.clone(), episode_label(e)))
+                        .map(|e| video_card(e.clone(), episode_label(e), resume_id.as_deref() == Some(e.id.as_str())))
                         .collect_view();
                     view! {
                         <section class="season">
@@ -363,7 +419,7 @@ pub fn LibraryPage(screen: RwSignal<Screen>) -> impl IntoView {
                             .into_iter()
                             .map(|v| {
                                 let label = v.title.clone();
-                                video_card(v, label)
+                                video_card(v, label, false)
                             })
                             .collect_view()}
                     </div>

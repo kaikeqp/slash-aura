@@ -7,8 +7,8 @@ use std::{fmt, path::Path, time::SystemTime};
 
 use aura_core::{
     library::{
-        AttemptRecord, EpisodeInfo, ImportKind, MediaKind, Progress, SeriesChoice, StudySettings,
-        VideoSummary,
+        AttemptRecord, EpisodeInfo, EpisodeLink, ImportKind, MediaKind, Progress, SeriesChoice,
+        StudySettings, VideoSummary, episode_code,
     },
     player::HelpLevel,
     types::Lang,
@@ -67,6 +67,9 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE videos ADD COLUMN series_id TEXT REFERENCES series(id);
     ALTER TABLE videos ADD COLUMN season INTEGER;
     ALTER TABLE videos ADD COLUMN episode INTEGER;
+"#,
+    r#"
+    ALTER TABLE videos ADD COLUMN completed_at INTEGER;
 "#,
 ];
 
@@ -240,7 +243,7 @@ impl Store {
                     COALESCE(p.position_ms, 0),
                     (SELECT COUNT(*) FROM segment_attempts a WHERE a.video_id = v.id),
                     (SELECT COUNT(*) FROM segment_attempts a WHERE a.video_id = v.id AND a.understood = 1),
-                    v.kind, v.series_id, s.title, v.season, v.episode
+                    v.kind, v.series_id, s.title, v.season, v.episode, v.completed_at IS NOT NULL
              FROM videos v
              LEFT JOIN playback_progress p ON p.video_id = v.id
              LEFT JOIN series s ON s.id = v.series_id
@@ -269,6 +272,7 @@ impl Store {
             Ok(VideoSummary {
                 kind,
                 episode,
+                completed: r.get(13)?,
                 id: r.get(0)?,
                 title: r.get(1)?,
                 file_found: Path::new(&path).is_file(),
@@ -304,7 +308,7 @@ impl Store {
             .ok_or(StoreError::NotFound)?;
         let title = match (series, season, episode) {
             (Some(series), Some(season), Some(episode)) => {
-                let code = format!("T{season}E{episode:02}");
+                let code = episode_code(season, episode);
                 if title == format!("Episódio {episode}") {
                     format!("{series} · {code}")
                 } else {
@@ -384,6 +388,46 @@ impl Store {
             )?;
         }
         Ok(())
+    }
+
+    /// Marca (ou desmarca) o vídeo como visto até o fim.
+    pub fn set_completed(&self, id: &str, completed: bool) -> Result<()> {
+        self.update_one(
+            "UPDATE videos SET completed_at = CASE WHEN ?2 THEN ?3 END WHERE id = ?1",
+            params![id, completed, now()],
+        )
+    }
+
+    /// Episódios vizinhos (anterior, próximo) na ordem temporada/episódio da mesma série.
+    pub fn episode_neighbors(&self, id: &str) -> Result<(Option<EpisodeLink>, Option<EpisodeLink>)> {
+        let position: Option<(Option<String>, Option<u32>, Option<u32>)> = self
+            .conn
+            .query_row(
+                "SELECT series_id, season, episode FROM videos WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((Some(series_id), Some(season), Some(episode))) = position else {
+            return Ok((None, None));
+        };
+        let neighbor = |comparison: &str, order: &str| -> Result<Option<EpisodeLink>> {
+            let sql = format!(
+                "SELECT id, season, episode FROM videos
+                 WHERE series_id = ?1 AND (season, episode) {comparison} (?2, ?3)
+                 ORDER BY season {order}, episode {order} LIMIT 1"
+            );
+            Ok(self
+                .conn
+                .query_row(&sql, params![series_id, season, episode], |r| {
+                    Ok(EpisodeLink {
+                        id: r.get(0)?,
+                        label: episode_code(r.get(1)?, r.get(2)?),
+                    })
+                })
+                .optional()?)
+        };
+        Ok((neighbor("<", "DESC")?, neighbor(">", "ASC")?))
     }
 
     pub fn record_attempt(&self, id: &str, attempt: &AttemptRecord) -> Result<()> {
@@ -642,6 +686,38 @@ mod tests {
         numbers.sort();
         assert_eq!(numbers, [(1, 1), (1, 2), (2, 1)]);
         assert_eq!(videos.iter().filter(|v| v.kind == MediaKind::Movie).count(), 1);
+    }
+
+    #[test]
+    fn vizinhos_seguem_temporada_e_episodio_e_visto_persiste() {
+        let mut store = Store::open_in_memory().unwrap();
+        let first = insert_episode(&mut store, SeriesChoice::New("S".into()), 1, 1);
+        let series_id = store.list_videos().unwrap()[0].episode.clone().unwrap().series_id;
+        let existing = || SeriesChoice::Existing(series_id.clone());
+        let season2 = insert_episode(&mut store, existing(), 2, 1);
+        let second = insert_episode(&mut store, existing(), 1, 2);
+        let label = |l: Option<EpisodeLink>| l.map(|l| (l.id, l.label));
+
+        let (prev, next) = store.episode_neighbors(&second).unwrap();
+        assert_eq!(label(prev), Some((first.clone(), "T1E01".into())));
+        assert_eq!(label(next), Some((season2.clone(), "T2E01".into())));
+        let (prev, next) = store.episode_neighbors(&first).unwrap();
+        assert!(prev.is_none() && next.is_some());
+        assert_eq!(store.episode_neighbors(&season2).unwrap().1, None);
+
+        store.set_completed(&first, true).unwrap();
+        let done = |id: &str| {
+            store
+                .list_videos()
+                .unwrap()
+                .into_iter()
+                .find(|v| v.id == id)
+                .unwrap()
+                .completed
+        };
+        assert!(done(&first) && !done(&second));
+        store.set_completed(&first, false).unwrap();
+        assert!(!done(&first));
     }
 
     #[test]

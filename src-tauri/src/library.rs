@@ -146,6 +146,7 @@ pub fn open_video(
         ));
     }
     store.touch_opened(&id).map_err(|e| e.to_string())?;
+    let (prev_episode, next_episode) = store.episode_neighbors(&id).map_err(|e| e.to_string())?;
     Ok(OpenedVideo {
         media_url: server.register(&video.path),
         en: parse_track(&video.en)?,
@@ -156,6 +157,8 @@ pub fn open_video(
         title: video.title,
         path: video.path,
         progress: video.progress,
+        prev_episode,
+        next_episode,
     })
 }
 
@@ -176,6 +179,13 @@ pub fn save_progress(
 pub fn record_attempt(library: State<'_, Library>, id: String, attempt: AttemptRecord) -> Result<(), String> {
     lock(&library)?
         .record_attempt(&id, &attempt)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_completed(library: State<'_, Library>, id: String, completed: bool) -> Result<(), String> {
+    lock(&library)?
+        .set_completed(&id, completed)
         .map_err(|e| e.to_string())
 }
 

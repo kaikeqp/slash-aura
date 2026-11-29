@@ -28,6 +28,7 @@ fn main() {
             library::open_video,
             library::save_progress,
             library::record_attempt,
+            library::set_completed,
             library::delete_video,
             library::relink_video,
             voices::analyze_voices,

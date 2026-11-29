@@ -24,7 +24,8 @@ fn App() -> impl IntoView {
         Screen::Import => view! { <import_page::ImportPage screen /> }.into_any(),
         Screen::Watch(video) => {
             let on_back = Callback::new(move |()| screen.set(Screen::Library));
-            view! { <study_player::StudyPlayer video on_back /> }.into_any()
+            let on_switch = Callback::new(move |next| screen.set(Screen::Watch(next)));
+            view! { <study_player::StudyPlayer video on_back on_switch /> }.into_any()
         }
     }
 }

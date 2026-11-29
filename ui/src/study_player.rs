@@ -76,7 +76,12 @@ fn clock(ms: u64) -> String {
 }
 
 #[component]
-pub fn StudyPlayer(video: Arc<OpenedVideo>, on_back: Callback<()>) -> impl IntoView {
+pub fn StudyPlayer(
+    video: Arc<OpenedVideo>,
+    on_back: Callback<()>,
+    /// Troca para outro vídeo já aberto (episódio anterior/próximo).
+    on_switch: Callback<Arc<OpenedVideo>>,
+) -> impl IntoView {
     let video_ref = NodeRef::<html::Video>::new();
     let video_id = StoredValue::new(video.id.clone());
     let en = Track::new(Some(video.en.cues.clone()), video.en_offset_ms);
@@ -206,11 +211,33 @@ pub fn StudyPlayer(video: Arc<OpenedVideo>, on_back: Callback<()>) -> impl IntoV
         };
         let (next, effects) = player::transition(&state.get_untracked(), event, &segs);
         let checkpoint = matches!(next, State::Awaiting(_) | State::Finished);
+        let finished = matches!(next, State::Finished);
         state.set(next);
         apply(effects);
         if checkpoint {
             save_progress();
         }
+        if finished {
+            let id = video_id.get_value();
+            spawn_local(async move {
+                if let Err(e) = api::set_completed(&id, true).await {
+                    push(format!("Não consegui marcar como visto: {e}"));
+                }
+            });
+        }
+    };
+
+    // Navegação entre episódios da mesma série: salva o progresso deste e abre o outro.
+    let prev_episode = StoredValue::new(video.prev_episode.clone());
+    let next_episode = StoredValue::new(video.next_episode.clone());
+    let go_to_episode = move |id: String| {
+        save_progress();
+        spawn_local(async move {
+            match api::open_video(&id).await {
+                Ok(opened) => on_switch.run(Arc::new(opened)),
+                Err(e) => push(format!("Não consegui abrir o episódio: {e}")),
+            }
+        });
     };
 
     // Motor de pausa: lê o tempo do vídeo e dispara o fim do trecho / da fala repetida.
@@ -470,15 +497,26 @@ pub fn StudyPlayer(video: Arc<OpenedVideo>, on_back: Callback<()>) -> impl IntoV
         }
         State::Finished => {
             let (understood, total) = attempts.with(|a| (a.iter().filter(|a| a.understood).count(), a.len()));
+            let next = next_episode.get_value().map(|next| {
+                view! {
+                    <button class="primary" on:click=move |_| go_to_episode(next.id.clone())>
+                        {format!("Próximo episódio · {} ▶", next.label)}
+                    </button>
+                }
+            });
+            let has_next = next.is_some();
             Some(
                 view! {
                     <div class="assess" on:click=|e| e.stop_propagation()>
-                        <h2>"Fim do episódio 🎉"</h2>
+                        <h2>{if has_next { "Fim do episódio 🎉" } else { "Fim 🎉" }}</h2>
                         <p class="muted">
                             {format!("Nesta sessão: {understood} de {total} trechos marcados como entendidos.")}
                         </p>
                         <div class="row">
-                            <button class="primary" on:click=move |_| on_back.run(())>"Voltar à biblioteca"</button>
+                            {next}
+                            <button class:primary=!has_next on:click=move |_| on_back.run(())>
+                                "Voltar à biblioteca"
+                            </button>
                         </div>
                     </div>
                 }
@@ -573,10 +611,26 @@ pub fn StudyPlayer(video: Arc<OpenedVideo>, on_back: Callback<()>) -> impl IntoV
                 <button class="icon-btn" on:click=back title="Voltar à biblioteca">"←"</button>
                 <span class="title">{title}</span>
                 {move || status().map(|s| view! { <span class="chip">{s}</span> })}
+                <span class="spacer"></span>
+                {prev_episode.get_value().map(|prev| {
+                    let title = format!("Episódio anterior ({})", prev.label);
+                    view! {
+                        <button class="icon-btn" title=title on:click=move |_| go_to_episode(prev.id.clone())>
+                            "‹ " {prev.label.clone()}
+                        </button>
+                    }
+                })}
+                {next_episode.get_value().map(|next| {
+                    let title = format!("Próximo episódio ({})", next.label);
+                    view! {
+                        <button class="icon-btn" title=title on:click=move |_| go_to_episode(next.id.clone())>
+                            {next.label.clone()} " ›"
+                        </button>
+                    }
+                })}
                 <Show when=move || voice_busy.get()>
                     <span class="chip busy" title=move || voice_status.get()>"analisando vozes"</span>
                 </Show>
-                <span class="spacer"></span>
                 <button
                     class="icon-btn"
                     class:on=move || settings_open.get()

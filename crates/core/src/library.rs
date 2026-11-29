@@ -63,6 +63,8 @@ pub struct VideoSummary {
     pub kind: MediaKind,
     /// Só para episódios.
     pub episode: Option<EpisodeInfo>,
+    /// Assistido até o fim (ou marcado como visto).
+    pub completed: bool,
 }
 
 /// Preferências de estudo guardadas por vídeo.
@@ -101,6 +103,14 @@ pub struct AttemptRecord {
     pub understood: bool,
 }
 
+/// Episódio vizinho para os botões "anterior" / "próximo" do player.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpisodeLink {
+    pub id: String,
+    /// "T1E03".
+    pub label: String,
+}
+
 /// Tudo o que o player precisa para abrir um vídeo da biblioteca.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenedVideo {
@@ -113,6 +123,35 @@ pub struct OpenedVideo {
     pub en_offset_ms: i64,
     pub pt_offset_ms: i64,
     pub progress: Progress,
+    pub prev_episode: Option<EpisodeLink>,
+    pub next_episode: Option<EpisodeLink>,
+}
+
+/// "T1E02".
+pub fn episode_code(season: u32, episode: u32) -> String {
+    format!("T{season}E{episode:02}")
+}
+
+/// Qual episódio abrir ao "continuar" uma série: o último aberto, se não terminou; senão o
+/// próximo na ordem que ainda não foi visto; numa série nunca aberta, o primeiro não visto.
+/// `None` quando todos foram vistos.
+pub fn series_continue(episodes: &[VideoSummary]) -> Option<&VideoSummary> {
+    let mut ordered: Vec<&VideoSummary> = episodes.iter().filter(|v| v.episode.is_some()).collect();
+    ordered.sort_by_key(|v| v.episode.as_ref().map(|e| (e.season, e.episode)));
+    let last_opened = ordered
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.last_opened_at.is_some())
+        .max_by_key(|(_, v)| v.last_opened_at);
+    match last_opened {
+        Some((_, v)) if !v.completed => Some(v),
+        Some((i, _)) => ordered[i + 1..]
+            .iter()
+            .chain(&ordered[..i])
+            .find(|v| !v.completed)
+            .copied(),
+        None => ordered.into_iter().find(|v| !v.completed),
+    }
 }
 
 /// Reconhece série, temporada e episódio no nome do arquivo: `Show.Name.S01E02.mkv`,
@@ -178,6 +217,72 @@ mod tests {
                 "{stem}"
             );
         }
+    }
+
+    fn ep(id: &str, season: u32, episode: u32, opened: Option<i64>, completed: bool) -> VideoSummary {
+        VideoSummary {
+            id: id.into(),
+            title: id.into(),
+            path: String::new(),
+            file_found: true,
+            duration_ms: None,
+            position_ms: 0,
+            attempts: 0,
+            understood: 0,
+            last_opened_at: opened,
+            thumbnail_url: None,
+            kind: MediaKind::Episode,
+            episode: Some(EpisodeInfo {
+                series_id: "s".into(),
+                series_title: "S".into(),
+                season,
+                episode,
+            }),
+            completed,
+        }
+    }
+
+    fn continue_id(episodes: &[VideoSummary]) -> Option<&str> {
+        series_continue(episodes).map(|v| v.id.as_str())
+    }
+
+    #[test]
+    fn serie_nova_comeca_no_primeiro_episodio_mesmo_fora_de_ordem() {
+        let eps = [
+            ep("t2e1", 2, 1, None, false),
+            ep("t1e2", 1, 2, None, false),
+            ep("t1e1", 1, 1, None, false),
+        ];
+        assert_eq!(continue_id(&eps), Some("t1e1"));
+    }
+
+    #[test]
+    fn continua_o_ultimo_aberto_se_nao_terminou() {
+        let eps = [
+            ep("t1e1", 1, 1, Some(10), true),
+            ep("t1e2", 1, 2, Some(20), false),
+            ep("t1e3", 1, 3, None, false),
+        ];
+        assert_eq!(continue_id(&eps), Some("t1e2"));
+    }
+
+    #[test]
+    fn ultimo_aberto_terminado_vai_para_o_proximo_inclusive_na_outra_temporada() {
+        let eps = [
+            ep("t1e1", 1, 1, Some(10), true),
+            ep("t1e2", 1, 2, Some(20), true),
+            ep("t2e1", 2, 1, None, false),
+        ];
+        assert_eq!(continue_id(&eps), Some("t2e1"));
+    }
+
+    #[test]
+    fn pula_episodios_ja_vistos_e_volta_ao_inicio_se_preciso() {
+        // Viu o último; o primeiro ainda falta.
+        let eps = [ep("t1e1", 1, 1, None, false), ep("t1e2", 1, 2, Some(20), true)];
+        assert_eq!(continue_id(&eps), Some("t1e1"));
+        let all_done = [ep("t1e1", 1, 1, Some(10), true), ep("t1e2", 1, 2, Some(20), true)];
+        assert_eq!(continue_id(&all_done), None);
     }
 
     #[test]

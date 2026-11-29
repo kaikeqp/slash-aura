@@ -237,3 +237,11 @@ button.suggested { border: 2px solid var(--accent); background: var(--accent-sof
   font: inherit; color: var(--text); padding: 10px 12px; border-radius: 8px;
   background: var(--surface-2); border: 1px solid var(--border);
 }
+
+.tags { display: flex; flex-wrap: wrap; gap: 6px; }
+.tags:empty { display: none; }
+.tag { font-size: 12px; padding: 2px 8px; border-radius: 99px; background: var(--surface-2); color: var(--muted); }
+.tag.next { background: var(--accent-soft); color: var(--accent-hover); }
+.tag.done { background: rgba(63, 178, 127, 0.16); color: #6fd3a5; }
+.card-actions button.link { font-size: 13px; padding: 4px; }
+.card-actions { gap: 4px; }

@@ -108,6 +108,17 @@ pub async fn record_attempt(id: &str, attempt: AttemptRecord) -> Result<(), Stri
     call("record_attempt", &AttemptArgs { id, attempt }).await
 }
 
+#[derive(Serialize)]
+struct CompletedArgs<'a> {
+    id: &'a str,
+    completed: bool,
+}
+
+/// Marca (ou desmarca) como visto até o fim.
+pub async fn set_completed(id: &str, completed: bool) -> Result<(), String> {
+    call("set_completed", &CompletedArgs { id, completed }).await
+}
+
 pub async fn delete_video(id: &str) -> Result<(), String> {
     call("delete_video", &IdArgs { id }).await
 }
