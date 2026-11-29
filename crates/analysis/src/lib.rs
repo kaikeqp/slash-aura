@@ -190,12 +190,17 @@ impl VoiceAnalyzer {
 
     fn embed(&self, audio: &[f32], start_ms: u64, end_ms: u64) -> Option<Vec<f32>> {
         let sample = |ms: u64| (ms as usize * SAMPLE_RATE / 1000).min(audio.len());
+        // A legenda pode passar do fim do áudio (arquivo errado, vídeo cortado): a fala precisa
+        // existir de fato no áudio. O sherpa-onnx (C++) trava com entrada vazia.
+        if sample(end_ms) < sample(start_ms) + sample_count(MIN_VOICE_MS) {
+            return None;
+        }
         let window_start = sample(start_ms.saturating_sub(DENOISE_PAD_MS));
         let window = &audio[window_start..sample(end_ms + DENOISE_PAD_MS)];
         let clean = self.denoiser.run(window, SAMPLE_RATE as i32).samples;
         let from = (sample(start_ms) - window_start).min(clean.len());
         let to = (sample(end_ms) - window_start).min(clean.len());
-        if to <= from {
+        if to < from + sample_count(MIN_VOICE_MS) {
             return None;
         }
         let stream = self.extractor.create_stream()?;
@@ -206,6 +211,10 @@ impl VoiceAnalyzer {
         }
         self.extractor.compute(&stream)
     }
+}
+
+fn sample_count(ms: u64) -> usize {
+    ms as usize * SAMPLE_RATE / 1000
 }
 
 fn cosine(a: &[f32], b: &[f32]) -> f32 {
@@ -223,6 +232,48 @@ mod tests {
         assert!((cosine(&[1.0, 0.0], &[1.0, 0.0]) - 1.0).abs() < 1e-6);
         assert!(cosine(&[1.0, 0.0], &[0.0, 1.0]).abs() < 1e-6);
         assert_eq!(cosine(&[0.0, 0.0], &[1.0, 0.0]), 0.0);
+    }
+
+    /// Roda só onde os modelos foram baixados (scripts/baixar-modelos.sh).
+    fn installed_models() -> Option<VoiceModels> {
+        let dir = std::env::var_os("HOME")
+            .map(PathBuf::from)?
+            .join(".local/share/dev.kaike.slashaura/models");
+        let models = VoiceModels::in_dir(&dir);
+        models.check().is_ok().then_some(models)
+    }
+
+    #[test]
+    fn legenda_alem_do_fim_do_audio_nao_derruba_a_analise() {
+        let Some(models) = installed_models() else {
+            eprintln!("modelos ausentes: teste ignorado");
+            return;
+        };
+        let analyzer = VoiceAnalyzer::new(&models).unwrap();
+        // 3 s de "áudio" e falas até 20 s: as de depois do fim precisam ser ignoradas.
+        let audio: Vec<f32> = (0..3 * SAMPLE_RATE)
+            .map(|i| (i as f32 * 0.05).sin() * 0.3)
+            .collect();
+        let cue = |seq: u32, start_ms: u64, end_ms: u64| Cue {
+            seq,
+            start_ms,
+            end_ms,
+            text: "Hello.".into(),
+            non_speech: false,
+        };
+        let cues = [
+            cue(1, 0, 1_200),
+            cue(2, 1_300, 2_900),
+            cue(3, 2_950, 3_400),
+            cue(4, 5_000, 8_000),
+            cue(5, 15_000, 20_000),
+        ];
+        let voices = analyzer.similarity(&audio, &cues, 0);
+        assert!(
+            voices.0.keys().all(|&seq| seq <= 2),
+            "só as falas dentro do áudio: {:?}",
+            voices.0
+        );
     }
 
     #[test]

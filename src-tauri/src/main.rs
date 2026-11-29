@@ -11,6 +11,9 @@ use store::Store;
 use tauri::Manager;
 
 fn main() {
+    if let Some(code) = voices::run_as_child() {
+        std::process::exit(code);
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {

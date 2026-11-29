@@ -1,5 +1,8 @@
 //! Comando de análise de vozes com cache em disco: a análise leva ~20 s por 10 min de vídeo,
 //! então o resultado é guardado por (arquivo de vídeo, legenda, offset).
+//!
+//! A análise usa código nativo em C++ (sherpa-onnx). Para que uma falha ali nunca derrube o app,
+//! ela roda num processo filho: o próprio executável chamado com `--analyze-voices <pedido.json>`.
 
 use std::{
     collections::hash_map::DefaultHasher,
@@ -10,7 +13,20 @@ use std::{
 
 use analysis::{VoiceAnalyzer, VoiceModels, load_audio};
 use aura_core::{segmentation::VoiceSimilarity, types::Cue};
+use serde::{Deserialize, Serialize};
 use tauri::Manager;
+
+/// Argumento que faz o executável rodar só a análise (processo filho).
+const CHILD_FLAG: &str = "--analyze-voices";
+
+/// Pedido de análise passado ao processo filho por arquivo (a lista de falas pode ser grande).
+#[derive(Serialize, Deserialize)]
+struct Request {
+    models_dir: PathBuf,
+    video_path: String,
+    cues: Vec<Cue>,
+    offset_ms: i64,
+}
 
 /// Mude quando o algoritmo mudar, para invalidar caches antigos.
 const ANALYSIS_VERSION: u32 = 2;
@@ -53,9 +69,13 @@ fn analyze_cached(
     {
         return Ok(voices);
     }
-    let analyzer = VoiceAnalyzer::new(&VoiceModels::in_dir(models)).map_err(|e| e.to_string())?;
-    let audio = load_audio(Path::new(video_path)).map_err(|e| e.to_string())?;
-    let voices = analyzer.similarity(&audio, cues, offset_ms);
+    let request = Request {
+        models_dir: models.to_path_buf(),
+        video_path: video_path.to_owned(),
+        cues: cues.to_vec(),
+        offset_ms,
+    };
+    let voices = run_child(cache_dir, &request)?;
     // Falha ao gravar o cache não impede o uso do resultado.
     let _ = std::fs::create_dir_all(cache_dir)
         .and_then(|()| std::fs::write(&cache_file, serde_json::to_vec(&voices).unwrap_or_default()));
@@ -80,4 +100,57 @@ fn cache_file(cache_dir: &Path, video_path: &str, cues: &[Cue], offset_ms: i64) 
         .hash(&mut hasher);
     serde_json::to_string(cues).unwrap_or_default().hash(&mut hasher);
     Ok(cache_dir.join(format!("{:016x}.json", hasher.finish())))
+}
+
+/// Roda a análise num processo filho e lê o resultado (JSON) da saída padrão.
+fn run_child(work_dir: &Path, request: &Request) -> Result<VoiceSimilarity, String> {
+    std::fs::create_dir_all(work_dir).map_err(|e| e.to_string())?;
+    let request_file = work_dir.join(format!("pedido-{}.json", std::process::id()));
+    std::fs::write(
+        &request_file,
+        serde_json::to_vec(request).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let output = std::process::Command::new(exe)
+        .arg(CHILD_FLAG)
+        .arg(&request_file)
+        .output();
+    let _ = std::fs::remove_file(&request_file);
+    let output = output.map_err(|e| format!("não consegui iniciar a análise: {e}"))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("a análise falhou ({}): {}", output.status, detail.trim()));
+    }
+    serde_json::from_slice(&output.stdout).map_err(|e| format!("resposta inválida da análise: {e}"))
+}
+
+/// Se o executável foi chamado como processo de análise, roda e devolve o código de saída.
+/// Chamado no início do `main`, antes de abrir qualquer janela.
+pub fn run_as_child() -> Option<i32> {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() != Some(CHILD_FLAG) {
+        return None;
+    }
+    let result = args
+        .next()
+        .ok_or_else(|| "faltou o arquivo do pedido".to_string())
+        .and_then(|file| {
+            let request: Request = serde_json::from_slice(&std::fs::read(file).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+            let analyzer =
+                VoiceAnalyzer::new(&VoiceModels::in_dir(&request.models_dir)).map_err(|e| e.to_string())?;
+            let audio = load_audio(Path::new(&request.video_path)).map_err(|e| e.to_string())?;
+            Ok(analyzer.similarity(&audio, &request.cues, request.offset_ms))
+        });
+    Some(match result {
+        Ok(voices) => {
+            println!("{}", serde_json::to_string(&voices).unwrap_or_default());
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            2
+        }
+    })
 }
