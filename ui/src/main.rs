@@ -31,6 +31,9 @@ fn App() -> impl IntoView {
 }
 
 fn main() {
-    console_error_panic_hook::set_once();
+    std::panic::set_hook(Box::new(|info| {
+        console_error_panic_hook::hook(info);
+        api::report_panic(&info.to_string());
+    }));
     leptos::mount::mount_to_body(App);
 }

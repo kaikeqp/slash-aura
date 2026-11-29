@@ -46,7 +46,7 @@ impl Track {
 }
 
 /// Ícones em SVG: glifos de texto (▶, ❚❚) ficam desalinhados conforme a fonte.
-fn play_icon() -> impl IntoView {
+pub fn play_icon() -> impl IntoView {
     view! {
         <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
             <path d="M8 5.5v13l11-6.5z" fill="currentColor"></path>
@@ -60,6 +60,14 @@ fn pause_icon() -> impl IntoView {
             <rect x="6.5" y="5" width="4" height="14" rx="1" fill="currentColor"></rect>
             <rect x="13.5" y="5" width="4" height="14" rx="1" fill="currentColor"></rect>
         </svg>
+    }
+}
+
+/// `set_interval` que é cancelado quando o componente sai da tela. Sem isso o timer continua
+/// rodando, lê sinais já descartados e o `panic` mata a UI inteira.
+fn every(interval: Duration, tick: impl Fn() + 'static) {
+    if let Ok(handle) = set_interval_with_handle(tick, interval) {
+        on_cleanup(move || handle.clear());
     }
 }
 
@@ -114,14 +122,18 @@ pub fn StudyPlayer(
     let pending_restore = StoredValue::new(Some(video.progress.position_ms).filter(|&p| p > 0));
 
     // Mostra um aviso por alguns segundos (um aviso novo substitui o anterior).
+    // Usa as versões `try_` porque avisos podem chegar de trabalho assíncrono que termina depois
+    // de o player sair da tela.
     let push = move |msg: String| {
-        let current = toast_generation.get_value() + 1;
-        toast_generation.set_value(current);
-        toast.set(Some(msg));
+        let Some(current) = toast_generation.try_get_value().map(|g| g + 1) else {
+            return;
+        };
+        toast_generation.try_set_value(current);
+        toast.try_set(Some(msg));
         set_timeout(
             move || {
-                if toast_generation.get_value() == current {
-                    toast.set(None);
+                if toast_generation.try_get_value() == Some(current) {
+                    toast.try_set(None);
                 }
             },
             TOAST_FOR,
@@ -241,29 +253,26 @@ pub fn StudyPlayer(
     };
 
     // Motor de pausa: lê o tempo do vídeo e dispara o fim do trecho / da fala repetida.
-    set_interval(
-        move || {
-            let Some(video) = video_ref.get_untracked() else {
-                return;
-            };
-            let t = (video.current_time() * 1000.0) as u64;
-            if now_ms.get_untracked() != t {
-                now_ms.set(t);
-            }
-            if video.paused() {
-                return;
-            }
-            let Some(segs) = segments.get_untracked() else {
-                return;
-            };
-            if let Some((at, event)) = state.with_untracked(|s| s.boundary(&segs))
-                && t + BOUNDARY_LEAD_MS >= at
-            {
-                dispatch(event);
-            }
-        },
-        Duration::from_millis(15),
-    );
+    every(Duration::from_millis(15), move || {
+        let Some(video) = video_ref.get_untracked() else {
+            return;
+        };
+        let t = (video.current_time() * 1000.0) as u64;
+        if now_ms.get_untracked() != t {
+            now_ms.set(t);
+        }
+        if video.paused() {
+            return;
+        }
+        let Some(segs) = segments.get_untracked() else {
+            return;
+        };
+        if let Some((at, event)) = state.with_untracked(|s| s.boundary(&segs))
+            && t + BOUNDARY_LEAD_MS >= at
+        {
+            dispatch(event);
+        }
+    });
 
     // Retomada: volta ao início (primeira fala) do trecho onde a última sessão parou.
     Effect::new(move |_| {
@@ -293,14 +302,11 @@ pub fn StudyPlayer(
         }
     });
 
-    set_interval(
-        move || {
-            if video_ref.get_untracked().is_some_and(|v| !v.paused()) {
-                save_progress();
-            }
-        },
-        SAVE_EVERY,
-    );
+    every(SAVE_EVERY, move || {
+        if video_ref.get_untracked().is_some_and(|v| !v.paused()) {
+            save_progress();
+        }
+    });
     // Preferências mudaram: salvar (não na primeira execução, que só registra as dependências).
     Effect::new(move |first: Option<()>| {
         let _ = (frequency.get(), strategy.get(), use_voices.get());
@@ -338,17 +344,14 @@ pub fn StudyPlayer(
             idle.set(false);
         }
     };
-    set_interval(
-        move || {
-            let playing = video_ref.get_untracked().is_some_and(|v| !v.paused());
-            let quiet = js_sys::Date::now() - last_activity.get_value() > IDLE_AFTER_MS;
-            let should_hide = playing && quiet && !settings_open.get_untracked();
-            if idle.get_untracked() != should_hide {
-                idle.set(should_hide);
-            }
-        },
-        Duration::from_millis(250),
-    );
+    every(Duration::from_millis(250), move || {
+        let playing = video_ref.get_untracked().is_some_and(|v| !v.paused());
+        let quiet = js_sys::Date::now() - last_activity.get_value() > IDLE_AFTER_MS;
+        let should_hide = playing && quiet && !settings_open.get_untracked();
+        if idle.get_untracked() != should_hide {
+            idle.set(should_hide);
+        }
+    });
 
     let keys = window_event_listener(ev::keydown, move |e| {
         wake();
@@ -421,17 +424,18 @@ pub fn StudyPlayer(
         let offset = en.offset_ms.get_untracked();
         spawn_local(async move {
             let result = api::analyze_voices(&path, index.cues(), offset).await;
-            if generation.get_value() != current {
+            // Saiu da tela (geração descartada) ou outra análise começou: ignora o resultado.
+            if generation.try_get_value() != Some(current) {
                 return;
             }
-            voice_busy.set(false);
+            voice_busy.try_set(false);
             match result {
                 Ok(found) => {
-                    voice_status.set(format!("Trocas de voz analisadas em {} falas.", found.0.len()));
-                    voices.set(found);
+                    voice_status.try_set(format!("Trocas de voz analisadas em {} falas.", found.0.len()));
+                    voices.try_set(found);
                 }
                 Err(e) => {
-                    voice_status.set(format!("Análise indisponível ({e}). Pausas só pela legenda."));
+                    voice_status.try_set(format!("Análise indisponível ({e}). Pausas só pela legenda."));
                     push("Não consegui analisar as vozes; pausas só pela legenda.".into());
                 }
             }
@@ -487,7 +491,7 @@ pub fn StudyPlayer(
                         </div>
                         <div class="row">
                             <button class="ghost" on:click=move |_| replay_last_cue()>
-                                "❝ Ouvir só a última fala" <kbd>"F"</kbd>
+                                "Ouvir só a última fala" <kbd>"F"</kbd>
                             </button>
                         </div>
                     </div>
@@ -500,7 +504,7 @@ pub fn StudyPlayer(
             let next = next_episode.get_value().map(|next| {
                 view! {
                     <button class="primary" on:click=move |_| go_to_episode(next.id.clone())>
-                        {format!("Próximo episódio · {} ▶", next.label)}
+                        {format!("Próximo episódio ({})", next.label)}
                     </button>
                 }
             });
@@ -508,7 +512,7 @@ pub fn StudyPlayer(
             Some(
                 view! {
                     <div class="assess" on:click=|e| e.stop_propagation()>
-                        <h2>{if has_next { "Fim do episódio 🎉" } else { "Fim 🎉" }}</h2>
+                        <h2>{if has_next { "Fim do episódio" } else { "Fim" }}</h2>
                         <p class="muted">
                             {format!("Nesta sessão: {understood} de {total} trechos marcados como entendidos.")}
                         </p>
@@ -616,7 +620,7 @@ pub fn StudyPlayer(
                     let title = format!("Episódio anterior ({})", prev.label);
                     view! {
                         <button class="icon-btn" title=title on:click=move |_| go_to_episode(prev.id.clone())>
-                            "‹ " {prev.label.clone()}
+                            "Anterior (" {prev.label.clone()} ")"
                         </button>
                     }
                 })}
@@ -624,7 +628,7 @@ pub fn StudyPlayer(
                     let title = format!("Próximo episódio ({})", next.label);
                     view! {
                         <button class="icon-btn" title=title on:click=move |_| go_to_episode(next.id.clone())>
-                            {next.label.clone()} " ›"
+                            "Próximo (" {next.label.clone()} ")"
                         </button>
                     }
                 })}
@@ -715,21 +719,21 @@ pub fn StudyPlayer(
                         {move || if is_playing() { pause_icon().into_any() } else { play_icon().into_any() }}
                     </button>
                     <button class="icon-btn" title="Voltar 5 s (←)" on:click=move |_| seek_by(-(ARROW_STEP_MS as i64))>
-                        "↺ 5"
+                        "−5 s"
                     </button>
                     <button class="icon-btn" title="Avançar 5 s (→)" on:click=move |_| seek_by(ARROW_STEP_MS as i64)>
-                        "5 ↻"
+                        "+5 s"
                     </button>
                     <button class="icon-btn" title="Repetir o trecho (R)" on:click=move |_| dispatch(Event::RepeatSegment)>
-                        "⟲ Trecho"
+                        "Repetir trecho"
                     </button>
                     <button class="icon-btn" title="Ouvir só a última fala (F)" on:click=move |_| replay_last_cue()>
-                        "❝ Fala"
+                        "Última fala"
                     </button>
                     <button
                         class="icon-btn"
                         class:on=move || current_help() != HelpLevel::None
-                        title="Trocar legenda: sem → EN → PT (L)"
+                        title="Trocar legenda: sem, EN, PT (L)"
                         on:click=move |_| dispatch(Event::CycleHelp)
                     >
                         {help_short}

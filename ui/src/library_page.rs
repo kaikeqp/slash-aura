@@ -26,7 +26,7 @@ fn continue_action(episodes: &[VideoSummary]) -> Option<(String, String)> {
     let verb = if started { "Continuar" } else { "Começar" };
     Some((
         target.id.clone(),
-        format!("▶ {verb} {}", episode_code(info.season, info.episode)),
+        format!("{verb} {}", episode_code(info.season, info.episode)),
     ))
 }
 
@@ -99,20 +99,25 @@ pub fn LibraryPage(screen: RwSignal<Screen>) -> impl IntoView {
 
     let reload = move || {
         spawn_local(async move {
+            // `try_`: a resposta pode chegar depois de a biblioteca sair da tela.
             match api::list_videos().await {
                 Ok(list) => {
-                    if tab.get_untracked().is_none() {
-                        tab.set(Some(list.first().map_or(Tab::Series, |v| Tab::of(v.kind))));
+                    if tab.try_get_untracked() == Some(None) {
+                        tab.try_set(Some(list.first().map_or(Tab::Series, |v| Tab::of(v.kind))));
                     }
-                    videos.set(Some(list));
+                    videos.try_set(Some(list));
                 }
-                Err(e) => message.set(Some(e)),
+                Err(e) => {
+                    message.try_set(Some(e));
+                }
             }
         })
     };
     reload();
     // Miniaturas de vídeos antigos são geradas em segundo plano: recarrega uma vez para mostrá-las.
-    set_timeout(reload, std::time::Duration::from_secs(3));
+    if let Ok(handle) = set_timeout_with_handle(reload, std::time::Duration::from_secs(3)) {
+        on_cleanup(move || handle.clear());
+    }
 
     let remove = move |id: String| {
         spawn_local(async move {
@@ -148,7 +153,7 @@ pub fn LibraryPage(screen: RwSignal<Screen>) -> impl IntoView {
 
     let thumb = |url: Option<String>| match url {
         Some(url) => view! { <img src=url alt="" /> }.into_any(),
-        None => view! { <span>"🎬"</span> }.into_any(),
+        None => view! { <span></span> }.into_any(),
     };
 
     // Cartão de um vídeo (filme, vídeo ou episódio).
@@ -212,7 +217,7 @@ pub fn LibraryPage(screen: RwSignal<Screen>) -> impl IntoView {
             <div class="card">
                 <div class="thumb" class:missing=!found on:click=open_thumb title=video.path.clone()>
                     {thumb(video.thumbnail_url.clone())}
-                    {found.then(|| view! { <div class="play-hint">"▶"</div> })}
+                    {found.then(|| view! { <div class="play-hint">{crate::study_player::play_icon()}</div> })}
                     <div class="progress">
                         <div style:width=format!("{watched:.1}%")></div>
                     </div>
@@ -221,8 +226,8 @@ pub fn LibraryPage(screen: RwSignal<Screen>) -> impl IntoView {
                     <div class="card-title">{label}</div>
                     <div class="card-meta">{meta.join(" · ")}</div>
                     <div class="tags">
-                        {highlight.then(|| view! { <span class="tag next">"▶ continuar aqui"</span> })}
-                        {video.completed.then(|| view! { <span class="tag done">"✓ visto"</span> })}
+                        {highlight.then(|| view! { <span class="tag next">"continuar aqui"</span> })}
+                        {video.completed.then(|| view! { <span class="tag done">"visto"</span> })}
                     </div>
                     {(!found).then(|| view! { <span class="badge">"arquivo não encontrado"</span> })}
                     <div class="card-actions">
@@ -292,7 +297,7 @@ pub fn LibraryPage(screen: RwSignal<Screen>) -> impl IntoView {
         // Clicar na miniatura retoma a série; sem nada para retomar, abre a lista de episódios.
         let resume = continue_action(&group.episodes);
         if resume.is_none() {
-            meta.push("série concluída ✓".into());
+            meta.push("série concluída".into());
         }
         let (thumb_resume, thumb_series) = (resume.clone(), group.id.clone());
         let open_thumb = move |_| match &thumb_resume {
@@ -303,7 +308,7 @@ pub fn LibraryPage(screen: RwSignal<Screen>) -> impl IntoView {
             <div class="card">
                 <div class="thumb" on:click=open_thumb>
                     {thumb(latest.thumbnail_url.clone())}
-                    <div class="play-hint">{if resume.is_some() { "▶" } else { "☰" }}</div>
+                    {resume.is_some().then(|| view! { <div class="play-hint">{crate::study_player::play_icon()}</div> })}
                 </div>
                 <div class="card-body">
                     <div class="card-title">{group.title.clone()}</div>
@@ -340,7 +345,7 @@ pub fn LibraryPage(screen: RwSignal<Screen>) -> impl IntoView {
         seasons.dedup();
         view! {
             <div class="series-header">
-                <button class="ghost" on:click=move |_| open_series.set(None)>"← Séries"</button>
+                <button class="ghost" on:click=move |_| open_series.set(None)>"Todas as séries"</button>
                 <h2 class="series-title">{group.title.clone()}</h2>
                 <span class="spacer"></span>
                 {resume.map(|(id, label)| {
@@ -371,10 +376,9 @@ pub fn LibraryPage(screen: RwSignal<Screen>) -> impl IntoView {
     let empty = move |what: &'static str| {
         view! {
             <div class="empty">
-                <span class="big">"🎬"</span>
                 <h2>{format!("Nenhum{what} ainda")}</h2>
                 <span>"Importe um vídeo com a legenda em inglês (e, se tiver, a em português)."</span>
-                <button class="primary" on:click=move |_| screen.set(Screen::Import)>"+ Importar"</button>
+                <button class="primary" on:click=move |_| screen.set(Screen::Import)>"Importar"</button>
             </div>
         }
     };
@@ -459,7 +463,7 @@ pub fn LibraryPage(screen: RwSignal<Screen>) -> impl IntoView {
                     <h1>"Slash Aura"</h1>
                 </div>
                 <span class="spacer"></span>
-                <button class="primary" on:click=move |_| screen.set(Screen::Import)>"+ Importar"</button>
+                <button class="primary" on:click=move |_| screen.set(Screen::Import)>"Importar"</button>
             </div>
             <nav class="tabs">
                 {tab_button(Tab::Series, "Séries")}
@@ -474,7 +478,7 @@ pub fn LibraryPage(screen: RwSignal<Screen>) -> impl IntoView {
                         view! {
                             <div class="notice">
                                 {m} <span class="spacer"></span>
-                                <button class="link" on:click=move |_| message.set(None)>"✕"</button>
+                                <button class="link" on:click=move |_| message.set(None)>"Fechar"</button>
                             </div>
                         }
                     })

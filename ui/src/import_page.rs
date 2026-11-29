@@ -22,7 +22,6 @@ fn pretty_stem(path: &str) -> String {
 /// Um arquivo a escolher: ícone, explicação e o nome escolhido.
 #[derive(Clone, Copy)]
 struct Slot {
-    icon: &'static str,
     title: &'static str,
     hint: &'static str,
     kind: &'static str,
@@ -57,7 +56,7 @@ pub fn ImportPage(screen: RwSignal<Screen>) -> impl IntoView {
                 .collect();
             series.sort_by_key(|(_, title)| title.to_lowercase());
             series.dedup_by(|a, b| a.0 == b.0);
-            known_series.set(series);
+            known_series.try_set(series);
         }
     });
 
@@ -165,7 +164,6 @@ pub fn ImportPage(screen: RwSignal<Screen>) -> impl IntoView {
     let row = move |target: RwSignal<Option<String>>, slot: Slot| {
         view! {
             <div class="file-row" class:done=move || target.with(Option::is_some)>
-                <span class="icon">{move || if target.with(Option::is_some) { "✓" } else { slot.icon }}</span>
                 <div class="info">
                     <div>
                         <strong>{slot.title}</strong>
@@ -195,18 +193,17 @@ pub fn ImportPage(screen: RwSignal<Screen>) -> impl IntoView {
     view! {
         <div class="page">
             <div class="page-header">
-                <button class="ghost" on:click=move |_| screen.set(Screen::Library)>"← Biblioteca"</button>
+                <button class="ghost" on:click=move |_| screen.set(Screen::Library)>"Voltar"</button>
                 <h1>"Importar"</h1>
             </div>
             <div class="import">
                 <div class="segmented kinds">
-                    {kind_button(MediaKind::Episode, "📺 Episódio de série")}
-                    {kind_button(MediaKind::Movie, "🎞 Filme")}
-                    {kind_button(MediaKind::Video, "▶ Vídeo")}
-                    <button disabled title="Em breve">"♪ Música"</button>
+                    {kind_button(MediaKind::Episode, "Episódio de série")}
+                    {kind_button(MediaKind::Movie, "Filme")}
+                    {kind_button(MediaKind::Video, "Vídeo")}
+                    <button disabled title="Em breve">"Música"</button>
                 </div>
                 {row(video, Slot {
-                    icon: "🎬",
                     title: "Vídeo",
                     hint: "MP4, MKV ou WebM. Fica onde está: a biblioteca guarda só o caminho.",
                     kind: "Vídeos",
@@ -214,7 +211,6 @@ pub fn ImportPage(screen: RwSignal<Screen>) -> impl IntoView {
                     optional: false,
                 })}
                 {row(en, Slot {
-                    icon: "🇬🇧",
                     title: "Legenda em inglês",
                     hint: "Arquivo .srt. Define onde o vídeo pausa.",
                     kind: "Legendas SRT",
@@ -222,7 +218,6 @@ pub fn ImportPage(screen: RwSignal<Screen>) -> impl IntoView {
                     optional: false,
                 })}
                 {row(pt, Slot {
-                    icon: "🇧🇷",
                     title: "Legenda em português",
                     hint: "Arquivo .srt. Usada como ajuda quando a inglesa não basta.",
                     kind: "Legendas SRT",

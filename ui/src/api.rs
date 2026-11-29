@@ -12,6 +12,23 @@ use wasm_bindgen::prelude::*;
 extern "C" {
     #[wasm_bindgen(js_namespace = ["window", "__TAURI__", "core"], catch)]
     async fn invoke(cmd: &str, args: JsValue) -> Result<JsValue, JsValue>;
+
+    /// Chamada síncrona, sem esperar resposta: usada no `panic`, quando o WASM está para morrer.
+    #[wasm_bindgen(js_namespace = ["window", "__TAURI__", "core"], js_name = invoke)]
+    fn invoke_detached(cmd: &str, args: JsValue) -> js_sys::Promise;
+}
+
+#[derive(Serialize)]
+struct PanicArgs<'a> {
+    message: &'a str,
+}
+
+/// Manda a mensagem de um `panic` da UI para o lado nativo (que grava em log). Depois de um
+/// `panic` o WASM fica inutilizável, então isso é a única pista do que aconteceu.
+pub fn report_panic(message: &str) {
+    if let Ok(args) = serde_wasm_bindgen::to_value(&PanicArgs { message }) {
+        let _ = invoke_detached("report_panic", args);
+    }
 }
 
 /// Chama um comando Tauri. Os nomes dos argumentos chegam ao Rust em snake_case a partir do
