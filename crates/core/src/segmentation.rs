@@ -23,14 +23,18 @@ pub enum Strategy {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SegmentationParams {
-    /// Trecho mais curto permitido (exceto o último, que termina no fim do vídeo).
+    /// Trecho mais curto permitido, em tempo de relógio (exceto o último, que termina no fim do vídeo).
     pub min_segment_ms: u64,
-    /// Abaixo disso, penalidade leve: pausas muito próximas cansam.
-    pub short_segment_ms: u64,
-    /// Até aqui o trecho tem duração confortável, sem penalidade.
-    pub comfort_max_ms: u64,
-    /// Máximo "suave": a penalidade cresce rápido depois dele, mas não é proibido.
-    pub soft_max_ms: u64,
+    // Os limites abaixo medem *fala* dentro do trecho, não tempo de relógio: silêncio, música e
+    // créditos não cansam o ouvido; um diálogo denso cansa rápido.
+    /// Menos fala que isso não justifica perguntar "entendeu?" (proibido, exceto no último trecho).
+    pub min_speech_ms: u64,
+    /// Abaixo disso, penalidade leve: perguntas frequentes demais cansam.
+    pub short_speech_ms: u64,
+    /// Até aqui o trecho tem fala confortável, sem penalidade.
+    pub comfort_speech_ms: u64,
+    /// Máximo "suave" de fala: a penalidade cresce rápido depois dele, mas não é proibido.
+    pub soft_max_speech_ms: u64,
     /// Custo fixo de interromper o vídeo: uma pausa só entra se sua pontuação superar isso.
     pub pause_cost: f64,
     /// O corte fica em `fim da fala + min(lacuna/2, isto)`.
@@ -49,9 +53,10 @@ impl Default for SegmentationParams {
     fn default() -> Self {
         Self {
             min_segment_ms: 8_000,
-            short_segment_ms: 15_000,
-            comfort_max_ms: 45_000,
-            soft_max_ms: 70_000,
+            min_speech_ms: 3_000,
+            short_speech_ms: 6_000,
+            comfort_speech_ms: 20_000,
+            soft_max_speech_ms: 35_000,
             pause_cost: 25.0,
             cut_margin_cap_ms: 400,
             gap_saturation_ms: 3_000,
@@ -175,13 +180,24 @@ pub fn plan(
         k if k == n + 1 => duration_ms,
         k => candidates[k - 1].at_ms,
     };
-    // O trecho final só tem fala se a última fala termina depois do último corte.
-    let last_speech_end = cues
+    // Fala acumulada antes de cada nó. Cortes nunca caem dentro de uma fala, então a fala de um
+    // trecho é a diferença entre os acumulados das suas pontas.
+    let speech: Vec<(u64, u64)> = cues
         .iter()
         .filter(|c| !c.non_speech)
-        .map(|c| c.end_ms.saturating_add_signed(offset_ms))
-        .max()
-        .unwrap_or(0);
+        .map(|c| {
+            (
+                c.start_ms.saturating_add_signed(offset_ms),
+                c.end_ms.saturating_add_signed(offset_ms),
+            )
+        })
+        .collect();
+    let speech_before: Vec<u64> = (0..=n + 1)
+        .map(|k| {
+            let t = at(k);
+            speech.iter().map(|&(s, e)| e.min(t).saturating_sub(s)).sum()
+        })
+        .collect();
 
     let mut best = vec![f64::NEG_INFINITY; n + 2];
     let mut prev = vec![0usize; n + 2];
@@ -198,14 +214,9 @@ pub fn plan(
                 continue;
             }
             let len = at(j) - at(i);
-            let silent_tail = is_final && at(i) >= last_speech_end;
-            let penalty = if silent_tail {
-                0.0
-            } else {
-                match length_penalty(len, is_final, params) {
-                    Some(p) => p,
-                    None => continue,
-                }
+            let speech_ms = speech_before[j] - speech_before[i];
+            let Some(penalty) = length_penalty(len, speech_ms, is_final, params) else {
+                continue;
             };
             let value = best[i] + gain - penalty;
             if value > best[j] {
@@ -225,25 +236,26 @@ pub fn plan(
     chosen
 }
 
-/// `None` = proibido. O último trecho pode ser curto (o vídeo acaba ali).
-fn length_penalty(len: u64, is_final: bool, p: &SegmentationParams) -> Option<f64> {
-    if len < p.min_segment_ms && !is_final {
+/// `None` = proibido. O último trecho pode ser curto ou quase sem fala (o vídeo acaba ali).
+fn length_penalty(len: u64, speech_ms: u64, is_final: bool, p: &SegmentationParams) -> Option<f64> {
+    if !is_final && (len < p.min_segment_ms || speech_ms < p.min_speech_ms) {
         return None;
     }
     let secs = |ms: u64| ms as f64 / 1000.0;
-    Some(if len < p.short_segment_ms {
+    Some(if speech_ms < p.short_speech_ms {
         if is_final {
             0.0
         } else {
-            10.0 * secs(p.short_segment_ms - len) / secs(p.short_segment_ms - p.min_segment_ms)
+            10.0 * secs(p.short_speech_ms - speech_ms) / secs(p.short_speech_ms - p.min_speech_ms)
         }
-    } else if len <= p.comfort_max_ms {
+    } else if speech_ms <= p.comfort_speech_ms {
         0.0
-    } else if len <= p.soft_max_ms {
-        let x = secs(len - p.comfort_max_ms) / secs(p.soft_max_ms - p.comfort_max_ms);
-        30.0 * x * x
+    } else if speech_ms <= p.soft_max_speech_ms {
+        let x = secs(speech_ms - p.comfort_speech_ms) / secs(p.soft_max_speech_ms - p.comfort_speech_ms);
+        40.0 * x * x
     } else {
-        30.0 + 2.0 * secs(len - p.soft_max_ms)
+        // Inclinação forte: mais barato pagar uma pausa ruim do que um trecho gigante.
+        40.0 + 6.0 * secs(speech_ms - p.soft_max_speech_ms)
     })
 }
 
@@ -397,9 +409,43 @@ mod tests {
         // Até o fim da última fala (180 s); o corte final pode cair logo depois dela.
         for c in chosen.iter().map(|c| c.at_ms).chain([180_000]) {
             let len = c.saturating_sub(last);
-            assert!(len <= params().soft_max_ms, "trecho de {len} ms");
+            // Aqui tudo é fala, então tempo de relógio = tempo de fala.
+            assert!(len <= params().soft_max_speech_ms, "trecho de {len} ms");
             last = c;
         }
+    }
+
+    #[test]
+    fn dialogo_denso_sem_lacunas_e_dividido_mesmo_assim() {
+        // Como em Sprite Fright 0:25–1:06: ~40 s de falas encostadas, todas terminando em ponto.
+        let mut cues: Vec<Cue> = (0..10)
+            .map(|i| speech(i + 1, 25.0 + i as f64 * 4.0, 29.0 + i as f64 * 4.0, "Sentence."))
+            .collect();
+        cues.insert(0, speech(100, 10.0, 22.0, "Intro."));
+        let chosen = plan(&cues, 0, 120_000, Strategy::Scored, &params());
+        let inside = chosen
+            .iter()
+            .filter(|c| c.at_ms > 25_500 && c.at_ms < 65_000)
+            .count();
+        assert!(
+            inside >= 1,
+            "40 s de fala contínua precisam de pelo menos uma pausa: {chosen:?}"
+        );
+    }
+
+    #[test]
+    fn trecho_quase_sem_fala_nao_gera_pergunta() {
+        // Como em 1:20–1:29: depois de uma boa pausa, só um "Gross!" de 1,6 s antes da próxima lacuna.
+        let cues = [
+            speech(1, 60.0, 80.2, "Oh. Oh, dear."),
+            speech(2, 87.3, 88.9, "Gross!"),
+            speech(3, 90.8, 105.0, "We're supposed to be studying nature."),
+        ];
+        let chosen = plan(&cues, 0, 200_000, Strategy::Scored, &params());
+        assert!(
+            !chosen.iter().any(|c| c.after_cue_seq == 2) || !chosen.iter().any(|c| c.after_cue_seq == 1),
+            "não pode haver um trecho só com o \"Gross!\": {chosen:?}"
+        );
     }
 
     #[test]
@@ -407,8 +453,10 @@ mod tests {
         let cues = [speech(1, 1.0, 9.0, "Hello there."), speech(2, 10.0, 20.0, "Bye.")];
         // 5 min de créditos depois da última fala.
         let chosen = plan(&cues, 0, 320_000, Strategy::Scored, &params());
-        assert_eq!(chosen.len(), 1);
-        assert!(chosen[0].reasons.contains(&Reason::EndOfDialogue));
+        // A última pausa é logo depois da última fala; nenhum corte dentro dos créditos.
+        let last = chosen.last().unwrap();
+        assert!(last.reasons.contains(&Reason::EndOfDialogue));
+        assert!(last.at_ms < 21_000);
     }
 
     #[test]

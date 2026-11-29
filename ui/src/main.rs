@@ -1,7 +1,7 @@
 mod api;
-mod test_player;
+mod study_player;
 
 fn main() {
     console_error_panic_hook::set_once();
-    leptos::mount::mount_to_body(test_player::TestPlayer);
+    leptos::mount::mount_to_body(study_player::StudyPlayer);
 }

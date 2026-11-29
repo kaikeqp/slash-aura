@@ -40,6 +40,26 @@ impl CueIndex {
         active.reverse();
         active
     }
+
+    /// A fala que o usuário quer ouvir de novo ao pedir "última fala" em `video_ms`: a última fala
+    /// já iniciada. Se ela começou há menos de `grace_ms`, o usuário quis a anterior.
+    pub fn last_speech(&self, video_ms: u64, offset_ms: i64, grace_ms: u64) -> Option<&Cue> {
+        let t = video_ms as i64 - offset_ms;
+        let started = self.cues.partition_point(|c| c.start_ms as i64 <= t);
+        let mut speech = self.cues[..started].iter().rev().filter(|c| !c.non_speech);
+        let latest = speech.next()?;
+        if t - (latest.start_ms as i64) < grace_ms as i64 {
+            return speech.next().or(Some(latest));
+        }
+        Some(latest)
+    }
+}
+
+/// Faixa de vídeo para repetir um cue com `margin_ms` de contexto de cada lado.
+pub fn replay_range(cue: &Cue, offset_ms: i64, margin_ms: u64) -> (u64, u64) {
+    let start = (cue.start_ms as i64 + offset_ms - margin_ms as i64).max(0) as u64;
+    let end = (cue.end_ms as i64 + offset_ms + margin_ms as i64).max(0) as u64;
+    (start, end)
 }
 
 #[cfg(test)]
@@ -104,6 +124,35 @@ mod tests {
             assert_eq!(seqs(&pt, t, 0), [1], "PT cobre {t} inteiro");
         }
         assert_eq!(seqs(&en, 4400, 0), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn ultima_fala_pula_efeitos_sonoros_e_respeita_a_tolerancia() {
+        let mut music = cue(2, 3000, 4000);
+        music.non_speech = true;
+        let index = CueIndex::new(vec![cue(1, 1000, 2000), music, cue(3, 5000, 6000)]);
+        let last = |t| index.last_speech(t, 0, 300).map(|c| c.seq);
+        assert_eq!(last(500), None);
+        assert_eq!(last(2500), Some(1));
+        assert_eq!(last(3500), Some(1), "efeito sonoro não é fala");
+        assert_eq!(
+            last(5100),
+            Some(1),
+            "fala 3 acabou de começar: o usuário quis a anterior"
+        );
+        assert_eq!(last(5400), Some(3));
+        assert_eq!(last(9000), Some(3));
+        // Na primeira fala não há anterior: fica com ela mesma.
+        assert_eq!(last(1100), Some(1));
+        // Offset de +1 s: a fala 3 passa a começar em 6 s.
+        assert_eq!(index.last_speech(5400, 1000, 300).map(|c| c.seq), Some(1));
+    }
+
+    #[test]
+    fn faixa_de_repeticao_com_margem_e_offset() {
+        let c = cue(1, 1000, 2000);
+        assert_eq!(replay_range(&c, 0, 300), (700, 2300));
+        assert_eq!(replay_range(&c, -900, 300), (0, 1400));
     }
 
     #[test]

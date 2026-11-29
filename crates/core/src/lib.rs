@@ -2,6 +2,8 @@
 
 pub mod cue_lookup;
 pub mod encoding;
+pub mod player;
 pub mod segmentation;
+pub mod segments;
 pub mod srt;
 pub mod types;

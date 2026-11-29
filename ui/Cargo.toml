@@ -9,7 +9,7 @@ wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 serde-wasm-bindgen = "0.6"
 js-sys = "0.3"
-web-sys = { version = "0.3", features = ["HtmlVideoElement", "HtmlMediaElement", "MediaError"] }
+web-sys = { version = "0.3", features = ["HtmlVideoElement", "HtmlMediaElement", "HtmlElement", "MediaError", "MouseEvent", "KeyboardEvent"] }
 serde.workspace = true
 console_error_panic_hook = "0.1"
 aura-core = { path = "../crates/core" }

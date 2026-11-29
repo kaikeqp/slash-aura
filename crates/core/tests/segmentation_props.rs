@@ -44,6 +44,11 @@ proptest! {
             // Dentro do vídeo, em ordem, e nenhum trecho (exceto o último) menor que o mínimo.
             prop_assert!(pause.at_ms > 0 && pause.at_ms < duration);
             prop_assert!(pause.at_ms - last >= params.min_segment_ms, "trecho curto: {} -> {}", last, pause.at_ms);
+            // Fala suficiente para valer a pergunta.
+            let speech: u64 = cues.iter().filter(|c| !c.non_speech)
+                .map(|c| c.end_ms.min(pause.at_ms).saturating_sub(c.start_ms.max(last)))
+                .sum();
+            prop_assert!(speech >= params.min_speech_ms, "pouca fala ({} ms) em {}..{}", speech, last, pause.at_ms);
             // Nunca no meio de uma fala.
             for cue in cues.iter().filter(|c| !c.non_speech) {
                 prop_assert!(!(cue.start_ms < pause.at_ms && pause.at_ms < cue.end_ms),
