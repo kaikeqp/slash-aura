@@ -390,6 +390,15 @@ pub fn StudyPlayer(
         dispatch(event);
     });
     on_cleanup(move || keys.remove());
+    // Tirar o <video> da página não solta o pipeline de mídia do WebKit (~45 MB por abertura do
+    // player, que nunca voltavam): é preciso esvaziar o `src` e chamar `load()`.
+    on_cleanup(move || {
+        if let Some(Some(video)) = video_ref.try_get_untracked() {
+            let _ = video.pause();
+            let _ = video.remove_attribute("src");
+            video.load();
+        }
+    });
 
     let active_text = move |lang: Lang| -> Vec<String> {
         let track = track_of(lang);
