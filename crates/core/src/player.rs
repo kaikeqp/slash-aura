@@ -150,7 +150,11 @@ impl State {
     /// Instante em que o motor de reprodução deve disparar um evento por conta própria.
     pub fn boundary(&self, segments: &Segments) -> Option<(u64, Event)> {
         match self {
-            Self::Playing(s) => Some((segments.end(s.segment), Event::SegmentEnd)),
+            // Logo depois de os trechos mudarem, o estado pode apontar para um trecho que não
+            // existe mais (até o `Resegment` chegar): sem fim de trecho até lá.
+            Self::Playing(s) if s.segment < segments.len() => {
+                Some((segments.end(s.segment), Event::SegmentEnd))
+            }
             Self::CueReplay { end_ms, .. } => Some((*end_ms, Event::CueReplayEnd)),
             _ => None,
         }
@@ -536,5 +540,12 @@ mod tests {
         let (state, effects) = go(Playing(study(2, H::En, 1)), Event::Resegment { now_ms: 5_000 });
         assert_eq!(state, Paused(Box::new(Playing(Study::fresh(0)))));
         assert_eq!(effects, [Pause, ShowSubtitle(None)]);
+    }
+
+    #[test]
+    fn trecho_que_sumiu_apos_reparticao_nao_tem_fim_nem_derruba() {
+        // 3 trechos em `segs()`; o estado ainda aponta para o 6º de uma partição anterior.
+        assert_eq!(Playing(study(5, H::None, 0)).boundary(&segs()), None);
+        assert!(Playing(study(2, H::None, 0)).boundary(&segs()).is_some());
     }
 }

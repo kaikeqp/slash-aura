@@ -559,7 +559,8 @@ pub fn StudyPlayer(
     // Trecho atual destacado na linha do tempo.
     let current_range = move || {
         let segs = segments.get()?;
-        let i = state.with(|s| s.study().map(|s| s.segment))?;
+        // O índice pode estar velho por um instante quando os trechos mudam (ver `boundary`).
+        let i = state.with(|s| s.study().map(|s| s.segment)).filter(|&i| i < segs.len())?;
         Some((percent(segs.start(i)), percent(segs.end(i) - segs.start(i))))
     };
 
