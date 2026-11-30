@@ -89,19 +89,26 @@ impl VoiceModels {
 /// Miniatura JPEG (480 px de largura) de um quadro do vídeo. Tenta um quadro aos 60 s, que
 /// costuma já mostrar a cena; em vídeos curtos cai para o primeiro segundo.
 pub fn extract_thumbnail(video: &Path, output: &Path) -> Result<(), AnalysisError> {
+    // Grava num temporário e só renomeia no fim: quem procura a miniatura nunca vê um arquivo
+    // pela metade nem um vazio deixado por uma falha (que seria tomado como miniatura pronta).
+    let partial = output.with_extension("parcial.jpg");
     for at in ["60", "1"] {
         let status = Command::new("ffmpeg")
             .args(["-v", "error", "-nostdin", "-y", "-ss", at, "-i"])
             .arg(video)
             .args(["-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "4"])
-            .arg(output)
+            .arg(&partial)
             .stderr(Stdio::null())
             .status()
             .map_err(|e| AnalysisError::Ffmpeg(format!("ffmpeg não encontrado ou não executou ({e})")))?;
-        if status.success() && output.metadata().is_ok_and(|m| m.len() > 0) {
+        if status.success()
+            && partial.metadata().is_ok_and(|m| m.len() > 0)
+            && std::fs::rename(&partial, output).is_ok()
+        {
             return Ok(());
         }
     }
+    let _ = std::fs::remove_file(&partial);
     Err(AnalysisError::Ffmpeg(
         "não consegui extrair um quadro do vídeo".into(),
     ))

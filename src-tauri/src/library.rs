@@ -103,10 +103,8 @@ pub fn import_video(
             }),
         })
         .map_err(|e| e.to_string())?;
-    // A miniatura é um enfeite: falhar aqui não impede a importação.
-    if let Some(output) = thumbnail_path(&app, &id) {
-        let _ = analysis::extract_thumbnail(Path::new(&video_path), &output);
-    }
+    // Em segundo plano: comandos síncronos rodam na thread da janela, e o ffmpeg a travaria.
+    spawn_thumbnail(&app, &id, &video_path);
     Ok(id)
 }
 
