@@ -64,9 +64,19 @@ fn analyze_cached(
     offset_ms: i64,
 ) -> Result<VoiceSimilarity, String> {
     let cache_file = cache_file(cache_dir, video_path, cues, offset_ms)?;
-    if let Ok(bytes) = std::fs::read(&cache_file)
-        && let Ok(voices) = serde_json::from_slice(&bytes)
-    {
+    let cached = || {
+        let bytes = std::fs::read(&cache_file).ok()?;
+        serde_json::from_slice::<VoiceSimilarity>(&bytes).ok()
+    };
+    if let Some(voices) = cached() {
+        return Ok(voices);
+    }
+    // Uma análise por vez: abrir e fechar o player várias vezes não pode empilhar processos
+    // (cada um usa todos os núcleos e o áudio inteiro em memória), e o arquivo do pedido é um
+    // só. Quem esperou pela mesma análise acha o resultado no cache.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(voices) = cached() {
         return Ok(voices);
     }
     let request = Request {
