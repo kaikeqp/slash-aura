@@ -420,7 +420,7 @@ pub fn StudyPlayer(
         generation.set_value(current);
         voices.set(VoiceSimilarity::default());
         voice_busy.set(true);
-        voice_status.set("Analisando as vozes… na primeira vez leva ~20 s por 10 min de vídeo.".into());
+        voice_status.set("Analisando as vozes… na primeira vez leva ~10 s por 10 min de vídeo.".into());
         let offset = en.offset_ms.get_untracked();
         spawn_local(async move {
             let result = api::analyze_voices(&path, index.cues(), offset).await;

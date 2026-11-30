@@ -1,4 +1,4 @@
-//! Comando de análise de vozes com cache em disco: a análise leva ~20 s por 10 min de vídeo,
+//! Comando de análise de vozes com cache em disco: a análise leva ~10 s por 10 min de vídeo,
 //! então o resultado é guardado por (arquivo de vídeo, legenda, offset).
 //!
 //! A análise usa código nativo em C++ (sherpa-onnx). Para que uma falha ali nunca derrube o app,

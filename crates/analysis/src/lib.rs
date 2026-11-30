@@ -9,6 +9,10 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
 };
 
 use aura_core::{segmentation::VoiceSimilarity, types::Cue};
@@ -139,67 +143,125 @@ pub fn load_audio(video: &Path) -> Result<Vec<f32>, AnalysisError> {
 pub struct VoiceAnalyzer {
     extractor: SpeakerEmbeddingExtractor,
     denoiser: OfflineSpeechDenoiser,
+    denoiser_model: PathBuf,
+}
+
+/// Uma fala a analisar, já em amostras: a janela com folga para o removedor de ruído e,
+/// dentro dela, o trecho da fala.
+struct Job {
+    seq: u32,
+    window: (usize, usize),
+    speech: (usize, usize),
 }
 
 impl VoiceAnalyzer {
     pub fn new(models: &VoiceModels) -> Result<Self, AnalysisError> {
         models.check()?;
+        // Mantenha 2 threads: o resultado da impressão de voz muda (pouco) com o número de threads.
         let extractor = SpeakerEmbeddingExtractor::create(&SpeakerEmbeddingExtractorConfig {
             model: Some(models.embedding.display().to_string()),
             num_threads: 2,
             ..Default::default()
         })
         .ok_or(AnalysisError::ModelLoad("impressão de voz"))?;
-        let denoiser = OfflineSpeechDenoiser::create(&OfflineSpeechDenoiserConfig {
-            model: OfflineSpeechDenoiserModelConfig {
-                gtcrn: OfflineSpeechDenoiserGtcrnModelConfig {
-                    model: Some(models.denoiser.display().to_string()),
-                },
-                num_threads: 2,
-                ..Default::default()
-            },
+        let denoiser =
+            create_denoiser(&models.denoiser).ok_or(AnalysisError::ModelLoad("remoção de ruído"))?;
+        Ok(Self {
+            extractor,
+            denoiser,
+            denoiser_model: models.denoiser.clone(),
         })
-        .ok_or(AnalysisError::ModelLoad("remoção de ruído"))?;
-        Ok(Self { extractor, denoiser })
     }
 
     /// Semelhança de voz de cada fala com a última fala anterior que teve voz utilizável.
     /// Falas curtas demais ficam de fora (sem entrada no mapa).
     pub fn similarity(&self, audio: &[f32], cues: &[Cue], offset_ms: i64) -> VoiceSimilarity {
+        let jobs: Vec<Job> = cues
+            .iter()
+            .filter(|c| !c.non_speech)
+            .filter_map(|cue| {
+                let start = cue.start_ms.saturating_add_signed(offset_ms) + TRIM_MS;
+                let end = cue
+                    .end_ms
+                    .saturating_add_signed(offset_ms)
+                    .saturating_sub(TRIM_MS);
+                if end < start + MIN_VOICE_MS {
+                    return None;
+                }
+                job(audio.len(), cue.seq, start, end)
+            })
+            .collect();
+        let embeddings = self.embed_all(audio, &jobs);
+
         let mut result = VoiceSimilarity::default();
-        let mut previous: Option<Vec<f32>> = None;
-        for cue in cues.iter().filter(|c| !c.non_speech) {
-            let start = cue.start_ms.saturating_add_signed(offset_ms) + TRIM_MS;
-            let end = cue
-                .end_ms
-                .saturating_add_signed(offset_ms)
-                .saturating_sub(TRIM_MS);
-            if end < start + MIN_VOICE_MS {
-                continue;
-            }
-            let Some(embedding) = self.embed(audio, start, end) else {
+        let mut previous: Option<&Vec<f32>> = None;
+        for (job, embedding) in jobs.iter().zip(&embeddings) {
+            let Some(embedding) = embedding else {
                 continue;
             };
-            if let Some(prev) = &previous {
-                result.0.insert(cue.seq, cosine(prev, &embedding));
+            if let Some(prev) = previous {
+                result.0.insert(job.seq, cosine(prev, embedding));
             }
             previous = Some(embedding);
         }
         result
     }
 
-    fn embed(&self, audio: &[f32], start_ms: u64, end_ms: u64) -> Option<Vec<f32>> {
-        let sample = |ms: u64| (ms as usize * SAMPLE_RATE / 1000).min(audio.len());
-        // A legenda pode passar do fim do áudio (arquivo errado, vídeo cortado): a fala precisa
-        // existir de fato no áudio. O sherpa-onnx (C++) trava com entrada vazia.
-        if sample(end_ms) < sample(start_ms) + sample_count(MIN_VOICE_MS) {
-            return None;
-        }
-        let window_start = sample(start_ms.saturating_sub(DENOISE_PAD_MS));
-        let window = &audio[window_start..sample(end_ms + DENOISE_PAD_MS)];
-        let clean = self.denoiser.run(window, SAMPLE_RATE as i32).samples;
-        let from = (sample(start_ms) - window_start).min(clean.len());
-        let to = (sample(end_ms) - window_start).min(clean.len());
+    /// Impressão de voz de cada fala, na ordem de `jobs`.
+    ///
+    /// A remoção de ruído é quase todo o custo (o GTCRN roda quadro a quadro) e cada fala é
+    /// independente, então ela é dividida entre threads, cada uma com o seu removedor. A impressão
+    /// de voz fica nesta thread, com um único extrator, para o resultado não mudar. Esta thread
+    /// também remove ruído quando não há fala limpa esperando: se nenhuma thread extra conseguir
+    /// carregar o modelo, a análise só fica mais lenta.
+    fn embed_all(&self, audio: &[f32], jobs: &[Job]) -> Vec<Option<Vec<f32>>> {
+        let mut embeddings = vec![None; jobs.len()];
+        let next = AtomicUsize::new(0);
+        let take = || {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            (i < jobs.len()).then_some(i)
+        };
+        let helpers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .saturating_sub(1)
+            .min(jobs.len().saturating_sub(1));
+        let model = self.denoiser_model.as_path();
+        std::thread::scope(|scope| {
+            let (sender, receiver) = mpsc::channel::<(usize, Vec<f32>)>();
+            for _ in 0..helpers {
+                let sender = sender.clone();
+                let take = &take;
+                scope.spawn(move || {
+                    let Some(denoiser) = create_denoiser(model) else {
+                        return;
+                    };
+                    while let Some(i) = take() {
+                        if sender.send((i, denoise(&denoiser, audio, &jobs[i]))).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+            drop(sender);
+            let mut extract = |i: usize, clean: Vec<f32>| {
+                embeddings[i] = self.extract(&clean, &jobs[i]);
+            };
+            while let Some(i) = take() {
+                extract(i, denoise(&self.denoiser, audio, &jobs[i]));
+                while let Ok((i, clean)) = receiver.try_recv() {
+                    extract(i, clean);
+                }
+            }
+            for (i, clean) in receiver {
+                extract(i, clean);
+            }
+        });
+        embeddings
+    }
+
+    fn extract(&self, clean: &[f32], job: &Job) -> Option<Vec<f32>> {
+        let from = (job.speech.0 - job.window.0).min(clean.len());
+        let to = (job.speech.1 - job.window.0).min(clean.len());
         if to < from + sample_count(MIN_VOICE_MS) {
             return None;
         }
@@ -211,6 +273,42 @@ impl VoiceAnalyzer {
         }
         self.extractor.compute(&stream)
     }
+}
+
+/// Uma thread basta por removedor: as chamadas por quadro são pequenas demais para dividir.
+fn create_denoiser(model: &Path) -> Option<OfflineSpeechDenoiser> {
+    OfflineSpeechDenoiser::create(&OfflineSpeechDenoiserConfig {
+        model: OfflineSpeechDenoiserModelConfig {
+            gtcrn: OfflineSpeechDenoiserGtcrnModelConfig {
+                model: Some(model.display().to_string()),
+            },
+            num_threads: 1,
+            ..Default::default()
+        },
+    })
+}
+
+fn job(audio_len: usize, seq: u32, start_ms: u64, end_ms: u64) -> Option<Job> {
+    let sample = |ms: u64| (ms as usize * SAMPLE_RATE / 1000).min(audio_len);
+    // A legenda pode passar do fim do áudio (arquivo errado, vídeo cortado): a fala precisa
+    // existir de fato no áudio. O sherpa-onnx (C++) trava com entrada vazia.
+    if sample(end_ms) < sample(start_ms) + sample_count(MIN_VOICE_MS) {
+        return None;
+    }
+    Some(Job {
+        seq,
+        window: (
+            sample(start_ms.saturating_sub(DENOISE_PAD_MS)),
+            sample(end_ms + DENOISE_PAD_MS),
+        ),
+        speech: (sample(start_ms), sample(end_ms)),
+    })
+}
+
+fn denoise(denoiser: &OfflineSpeechDenoiser, audio: &[f32], job: &Job) -> Vec<f32> {
+    denoiser
+        .run(&audio[job.window.0..job.window.1], SAMPLE_RATE as i32)
+        .samples
 }
 
 fn sample_count(ms: u64) -> usize {
@@ -274,6 +372,30 @@ mod tests {
             "só as falas dentro do áudio: {:?}",
             voices.0
         );
+    }
+
+    #[test]
+    fn remocao_de_ruido_em_paralelo_da_o_mesmo_resultado() {
+        let Some(models) = installed_models() else {
+            eprintln!("modelos ausentes: teste ignorado");
+            return;
+        };
+        let analyzer = VoiceAnalyzer::new(&models).unwrap();
+        // 30 s de "voz" com timbre variando, em falas de 1,5 s.
+        let audio: Vec<f32> = (0..30 * SAMPLE_RATE)
+            .map(|i| {
+                let t = i as f32 / SAMPLE_RATE as f32;
+                ((t * (150.0 + 20.0 * (t / 3.0).floor())).sin() * 0.3) * (t * 3.0).sin().abs()
+            })
+            .collect();
+        let jobs: Vec<Job> = (0..18)
+            .filter_map(|n| job(audio.len(), n, n as u64 * 1_600, n as u64 * 1_600 + 1_500))
+            .collect();
+        let sequential: Vec<_> = jobs
+            .iter()
+            .map(|j| analyzer.extract(&denoise(&analyzer.denoiser, &audio, j), j))
+            .collect();
+        assert_eq!(analyzer.embed_all(&audio, &jobs), sequential);
     }
 
     #[test]
