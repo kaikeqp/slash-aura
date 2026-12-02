@@ -39,11 +39,12 @@ pub async fn analyze_voices(
     cues: Vec<Cue>,
     offset_ms: i64,
 ) -> Result<VoiceSimilarity, String> {
-    let models = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| e.to_string())?
-        .join("models");
+    // Modelos baixados para a pasta de dados (desenvolvimento) ou os que vêm no instalador.
+    let downloaded = app.path().app_data_dir().map_err(|e| e.to_string())?.join("models");
+    let models = match app.path().resource_dir() {
+        Ok(resources) if !downloaded.is_dir() => resources.join("models"),
+        _ => downloaded,
+    };
     let cache = app
         .path()
         .app_cache_dir()
@@ -122,7 +123,7 @@ fn run_child(work_dir: &Path, request: &Request) -> Result<VoiceSimilarity, Stri
     )
     .map_err(|e| e.to_string())?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let output = std::process::Command::new(exe)
+    let output = analysis::background_command(exe)
         .arg(CHILD_FLAG)
         .arg(&request_file)
         .output();

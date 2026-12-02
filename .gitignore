@@ -2,3 +2,4 @@
 /ui/dist
 /fixtures/out
 /src-tauri/gen
+/src-tauri/windows-bundle

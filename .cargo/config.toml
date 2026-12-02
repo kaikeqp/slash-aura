@@ -4,3 +4,8 @@ jobs = 2
 
 [target.x86_64-unknown-linux-gnu]
 rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+
+# A biblioteca do sherpa-onnx para Windows é compilada com o runtime C estático (/MT): o Rust
+# precisa usar o mesmo, senão o link falha por runtimes misturados.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

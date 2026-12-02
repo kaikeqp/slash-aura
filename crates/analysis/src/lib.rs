@@ -46,7 +46,7 @@ impl fmt::Display for AnalysisError {
                 let list: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
                 write!(
                     f,
-                    "modelos de voz ausentes: {} (rode scripts/baixar-modelos.sh)",
+                    "modelos de voz ausentes: {} (reinstale o app ou rode scripts/baixar-modelos.sh)",
                     list.join(", ")
                 )
             }
@@ -86,6 +86,30 @@ impl VoiceModels {
     }
 }
 
+/// Processo auxiliar sem janela própria: no Windows, um app gráfico que chama um programa de
+/// console abre uma janela preta para ele, a menos que peça o contrário.
+pub fn background_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[allow(unused_mut)]
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+/// O ffmpeg que acompanha o app (ao lado do executável, como no instalador do Windows) ou,
+/// sem ele, o do sistema.
+fn ffmpeg() -> Command {
+    let bundled = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.join(format!("ffmpeg{}", std::env::consts::EXE_SUFFIX))))
+        .filter(|path| path.is_file());
+    background_command(bundled.as_deref().map_or(Path::new("ffmpeg"), |p| p))
+}
+
 /// Miniatura JPEG (480 px de largura) de um quadro do vídeo. Tenta um quadro aos 60 s, que
 /// costuma já mostrar a cena; em vídeos curtos cai para o primeiro segundo.
 pub fn extract_thumbnail(video: &Path, output: &Path) -> Result<(), AnalysisError> {
@@ -93,7 +117,7 @@ pub fn extract_thumbnail(video: &Path, output: &Path) -> Result<(), AnalysisErro
     // pela metade nem um vazio deixado por uma falha (que seria tomado como miniatura pronta).
     let partial = output.with_extension("parcial.jpg");
     for at in ["60", "1"] {
-        let status = Command::new("ffmpeg")
+        let status = ffmpeg()
             .args(["-v", "error", "-nostdin", "-y", "-ss", at, "-i"])
             .arg(video)
             .args(["-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "4"])
@@ -116,7 +140,7 @@ pub fn extract_thumbnail(video: &Path, output: &Path) -> Result<(), AnalysisErro
 
 /// Áudio do vídeo em mono 16 kHz (f32), decodificado pelo ffmpeg do sistema.
 pub fn load_audio(video: &Path) -> Result<Vec<f32>, AnalysisError> {
-    let mut child = Command::new("ffmpeg")
+    let mut child = ffmpeg()
         .args(["-v", "error", "-nostdin", "-i"])
         .arg(video)
         .args(["-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "-"])

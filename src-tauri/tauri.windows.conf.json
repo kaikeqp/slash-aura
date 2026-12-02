@@ -1,0 +1,18 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "build": {
+    "windows": {
+      "staticVCRuntime": false
+    }
+  },
+  "bundle": {
+    "targets": [
+      "nsis"
+    ],
+    "resources": {
+      "windows-bundle/ffmpeg.exe": "ffmpeg.exe",
+      "windows-bundle/models/": "models/",
+      "windows-bundle/ffmpeg-LICENSE.txt": "ffmpeg-LICENSE.txt"
+    }
+  }
+}
